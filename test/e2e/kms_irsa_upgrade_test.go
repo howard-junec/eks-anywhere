@@ -404,7 +404,8 @@ EOF`)
 	}
 	t.Logf("KMS_UPGRADE_JOIN_ENDPOINT_VERIFIED node=%s uid=%s hostSetting=verified activeKubeletConfig=verified originalBootstrapConfig=%s", node.Name, node.UID, bootstrap)
 
-	// Keep timestamps and process IDs so retries can be distinguished. Other
+	// Restoration may also run after a failed start. Keep the success marker
+	// and process IDs so completed attempts can be distinguished from retries. Other
 	// bootstrap journal entries can contain user data and must stay on the node.
 	out, err = ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
 set -euo pipefail
@@ -413,13 +414,13 @@ journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o shor
     pid = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", pid)
     msg = substr($0, RSTART+RLENGTH); label = ""
     if (msg == "Local KMS provider is pending; using the ready discovery API for kubelet registration") label = "fallback"
-    if (msg == "Local API is ready; restoring the kubeadm-selected kubelet endpoint") label = "restore"
+    if (msg == "Restoring the kubeadm-selected kubelet endpoint" || msg == "Local API is ready; restoring the kubeadm-selected kubelet endpoint") label = "restoreAttempt"
     if (msg == "Bottlerocket bootstrap was successful. Disabled bootstrap container") label = "success"
     if (label != "") {print label, "unixTime=" $1, "pid=" pid; seen[label] = 1}
   }
   END {
     if (!seen["fallback"]) print "fallback=unobserved"
-    if (!seen["restore"]) print "restore=unobserved"
+    if (!seen["restoreAttempt"]) print "restoreAttempt=unobserved"
     if (!seen["success"]) print "success=unobserved"
   }'
 EOF`)
