@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,6 +159,7 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 			t.Fatalf("node %s bootstrap image %q does not match target bundle %q", node.Name, image, wantImage)
 		}
 		t.Logf("KMS_UPGRADE_JOIN_IMAGE_VERIFIED node=%s uid=%s image=%s", node.Name, node.UID, image)
+		verifyKMSJoinEndpoint(t, client, node)
 	}
 	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36", 2)
 	t.Log("KMS_UPGRADE_TARGET_VERIFIED: two replacement 1.36 control planes and the original encrypted marker")
@@ -345,6 +347,105 @@ EOF`
 		return "", fmt.Errorf("Bottlerocket did not report the kubeadm-bootstrap source")
 	}
 	return image, nil
+}
+
+func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *corev1.Node) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	ns := client.CoreV1().Pods("kube-system")
+	mirror, err := ns.Get(ctx, "kube-apiserver-"+node.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Kubeadm 1.36 writes the same control-plane LocalAPIEndpoint to its bootstrap
+	// kubeconfig and this static pod annotation. The annotation survives bootstrap cleanup.
+	endpoint, err := netip.ParseAddrPort(mirror.Annotations["kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint"])
+	if err != nil || endpoint.Port() == 0 || endpoint.Addr().Zone() != "" || mirror.Spec.NodeName != node.Name || mirror.Annotations[corev1.MirrorPodAnnotationKey] == "" {
+		t.Fatalf("missing valid kubeadm endpoint on the API server mirror pod for %s", node.Name)
+	}
+	want := "https://" + endpoint.String()
+	ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
+	address := kmsNodeIP(t, node)
+	out, err := ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
+set -euo pipefail
+want='`+want+`'
+# Read only the server field from these single-cluster kubeconfigs.
+matches_server() {
+  awk -v want="$want" '$1 == "server:" {gsub(/"/,"",$2); total++; matched += ($2 == want)} END {exit !(total == 1 && matched == 1)}' "$1"
+}
+pid=$(systemctl show -p MainPID --value kubelet.service)
+tr '\000' '\n' < "/proc/$pid/cmdline" | awk '
+  $0 == "--kubeconfig" {getline; path=$0}
+  /^--kubeconfig=/ {path=substr($0,14)}
+  END {exit !(path == "/etc/kubernetes/kubelet/kubeconfig")}'
+matches_server /etc/kubernetes/kubelet/kubeconfig || { echo 'effective kubelet endpoint mismatch' >&2; exit 1; }
+if test -e /var/lib/kubeadm/bootstrap-kubelet.conf; then
+  matches_server /var/lib/kubeadm/bootstrap-kubelet.conf || { echo 'kubeadm bootstrap endpoint mismatch' >&2; exit 1; }
+  echo verified
+else
+  echo unavailable
+fi
+exec apiclient get settings.kubernetes.api-server
+EOF`)
+	if err != nil {
+		t.Fatalf("checking kubelet configuration on %s: %v", node.Name, err)
+	}
+	bootstrap, raw, found := strings.Cut(out, "\n")
+	var host struct {
+		Settings struct {
+			Kubernetes struct {
+				Server string `json:"api-server"`
+			}
+		}
+	}
+	if !found || (bootstrap != "verified" && bootstrap != "unavailable") || json.Unmarshal([]byte(raw), &host) != nil || host.Settings.Kubernetes.Server != want {
+		t.Fatalf("Bottlerocket did not report the kubeadm-selected API endpoint on %s", node.Name)
+	}
+	t.Logf("KMS_UPGRADE_JOIN_ENDPOINT_VERIFIED node=%s uid=%s hostSetting=verified activeKubeletConfig=verified originalBootstrapConfig=%s", node.Name, node.UID, bootstrap)
+
+	// Keep timestamps and process IDs so retries can be distinguished. Other
+	// bootstrap journal entries can contain user data and must stay on the node.
+	out, err = ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
+set -euo pipefail
+journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o short-unix | awk '
+  match($0, /host-containers@kubeadm-bootstrap\[[0-9]+\]: /) {
+    pid = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", pid)
+    msg = substr($0, RSTART+RLENGTH); label = ""
+    if (msg == "Local KMS provider is pending; using the ready discovery API for kubelet registration") label = "fallback"
+    if (msg == "Local API is ready; restoring the kubeadm-selected kubelet endpoint") label = "restore"
+    if (msg == "Bottlerocket bootstrap was successful. Disabled bootstrap container") label = "success"
+    if (label != "") {print label, "unixTime=" $1, "pid=" pid; seen[label] = 1}
+  }
+  END {
+    if (!seen["fallback"]) print "fallback=unobserved"
+    if (!seen["restore"]) print "restore=unobserved"
+    if (!seen["success"]) print "success=unobserved"
+  }'
+EOF`)
+	if err != nil {
+		t.Logf("KMS_UPGRADE_JOIN_JOURNAL node=%s unavailable", node.Name)
+	} else {
+		t.Logf("KMS_UPGRADE_JOIN_JOURNAL node=%s\n%s", node.Name, strings.TrimSpace(out))
+	}
+	pods, err := ns.List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + node.Name, LabelSelector: "app=" + kmsProvider})
+	if err != nil {
+		t.Logf("KMS_UPGRADE_JOIN_PROVIDER node=%s startedAt=unavailable", node.Name)
+		return
+	}
+	for _, p := range pods.Items {
+		owner := metav1.GetControllerOf(&p)
+		if p.DeletionTimestamp != nil || owner == nil || owner.Kind != "DaemonSet" || owner.Name != kmsProvider || !hasIRSA(&p) {
+			continue
+		}
+		for _, c := range p.Status.ContainerStatuses {
+			if c.Name == kmsProvider && c.State.Running != nil && !c.State.Running.StartedAt.IsZero() {
+				t.Logf("KMS_UPGRADE_JOIN_PROVIDER node=%s podUID=%s daemonSetUID=%s startedAt=%s restarts=%d", node.Name, p.UID, owner.UID, c.State.Running.StartedAt.UTC().Format(time.RFC3339), c.RestartCount)
+				return
+			}
+		}
+	}
+	t.Logf("KMS_UPGRADE_JOIN_PROVIDER node=%s startedAt=unavailable", node.Name)
 }
 
 func createKMSMarker(t *testing.T, client kubernetes.Interface) *corev1.Secret {
