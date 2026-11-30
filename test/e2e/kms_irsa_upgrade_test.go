@@ -116,8 +116,6 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35", 2)
 	t.Log("KMS_UPGRADE_SOURCE_VERIFIED: two 1.35 control planes with IRSA providers and an etcd KMS v1 marker")
 
-	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithKubernetesVersion(v1alpha1.Kube136)),
-		api.VSphereToConfigFiller(api.WithTemplateForAllMachines("")))
 	cleanupCLI = framework.ExecuteWithEksaRelease(target)
 	opts := []framework.CommandOpt{cleanupCLI, framework.WithControlPlaneWaitTimeout("18m"), framework.WithPerMachineWaitTimeout("12m")}
 	targetManifest := target.BundleManifestUrl
@@ -144,6 +142,10 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	if wantImage == "" {
 		t.Fatal("target bundle contains no Bottlerocket bootstrap image for Kubernetes 1.36")
 	}
+	// Reuse the lab's release-specific template for both the stock and candidate runs.
+	template := filepath.Join("/", os.Getenv("T_VSPHERE_DATACENTER"), "vm", "Templates", version.EksD.Name+"-bottlerocket")
+	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithKubernetesVersion(v1alpha1.Kube136)),
+		api.VSphereToConfigFiller(api.WithTemplateForAllMachines(template)))
 	stage = "target-upgrade"
 	t.Log("KMS_UPGRADE_TARGET_STARTED: upgrading to v0.26.5 / Kubernetes 1.36")
 	fixture.UpgradeCluster(append(opts, limitKMSCommand("65m"))...)
