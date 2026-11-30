@@ -372,13 +372,23 @@ set -euo pipefail
 want='`+want+`'
 # Read only the server field from these single-cluster kubeconfigs.
 matches_server() {
-  awk -v want="$want" '$1 == "server:" {gsub(/"/,"",$2); total++; matched += ($2 == want)} END {exit !(total == 1 && matched == 1)}' "$1"
+  local key value more count=0
+  while read -r key value more; do
+    [[ $key == server: ]] || continue
+    [[ -z $more && ( $value == "$want" || $value == "\"$want\"" ) ]] || return 1
+    ((count+=1))
+  done < "$1"
+  [[ $count == 1 ]]
 }
 pid=$(systemctl show -p MainPID --value kubelet.service)
-tr '\000' '\n' < "/proc/$pid/cmdline" | awk '
-  $0 == "--kubeconfig" {getline; path=$0}
-  /^--kubeconfig=/ {path=substr($0,14)}
-  END {exit !(path == "/etc/kubernetes/kubelet/kubeconfig")}'
+config=
+while IFS= read -r -d '' arg; do
+  case $arg in
+    --kubeconfig) IFS= read -r -d '' config ;;
+    --kubeconfig=*) config=${arg#--kubeconfig=} ;;
+  esac
+done < "/proc/$pid/cmdline"
+[[ $config == /etc/kubernetes/kubelet/kubeconfig ]] || { echo 'unexpected active kubelet configuration' >&2; exit 1; }
 matches_server /etc/kubernetes/kubelet/kubeconfig || { echo 'effective kubelet endpoint mismatch' >&2; exit 1; }
 if test -e /var/lib/kubeadm/bootstrap-kubelet.conf; then
   matches_server /var/lib/kubeadm/bootstrap-kubelet.conf || { echo 'kubeadm bootstrap endpoint mismatch' >&2; exit 1; }
@@ -409,20 +419,24 @@ EOF`)
 	// bootstrap journal entries can contain user data and must stay on the node.
 	out, err = ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
 set -euo pipefail
-journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o short-unix | awk '
-  match($0, /host-containers@kubeadm-bootstrap\[[0-9]+\]: /) {
-    pid = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", pid)
-    msg = substr($0, RSTART+RLENGTH); label = ""
-    if (msg == "Local KMS provider is pending; using the ready discovery API for kubelet registration") label = "fallback"
-    if (msg == "Restoring the kubeadm-selected kubelet endpoint" || msg == "Local API is ready; restoring the kubeadm-selected kubelet endpoint") label = "restoreAttempt"
-    if (msg == "Bottlerocket bootstrap was successful. Disabled bootstrap container") label = "success"
-    if (label != "") {print label, "unixTime=" $1, "pid=" pid; seen[label] = 1}
-  }
-  END {
-    if (!seen["fallback"]) print "fallback=unobserved"
-    if (!seen["restoreAttempt"]) print "restoreAttempt=unobserved"
-    if (!seen["success"]) print "success=unobserved"
-  }'
+journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o short-unix | {
+  declare -A seen=()
+  while read -r timestamp hostname source message; do
+    [[ $timestamp =~ ^[0-9]+\.[0-9]+$ && $source =~ ^host-containers@kubeadm-bootstrap\[([0-9]+)\]:$ ]] || continue
+    pid=${BASH_REMATCH[1]}
+    case $message in
+      'Local KMS provider is pending; using the ready discovery API for kubelet registration') label=fallback ;;
+      'Restoring the kubeadm-selected kubelet endpoint'|'Local API is ready; restoring the kubeadm-selected kubelet endpoint') label=restoreAttempt ;;
+      'Bottlerocket bootstrap was successful. Disabled bootstrap container') label=success ;;
+      *) continue ;;
+    esac
+    printf '%s unixTime=%s pid=%s\n' "$label" "$timestamp" "$pid"
+    seen[$label]=1
+  done
+  for label in fallback restoreAttempt success; do
+    if [[ -z ${seen[$label]:-} ]]; then printf '%s=unobserved\n' "$label"; fi
+  done
+}
 EOF`)
 	if err != nil {
 		t.Logf("KMS_UPGRADE_JOIN_JOURNAL node=%s unavailable", node.Name)
@@ -509,8 +523,19 @@ func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes
 	// Use the etcdctl inside the running Bottlerocket etcd container. Read only this fixture's test key.
 	const readMarker = `sudo sheltie <<'EOF'
 set -euo pipefail
-container=$(ctr -n k8s.io c ls | awk '/etcd-io/ {print $1}')
-ctr -n k8s.io t exec --exec-id kms-marker-check "$container" etcdctl --command-timeout=10s --cacert=/var/lib/etcd/pki/ca.crt --cert=/var/lib/etcd/pki/server.crt --key=/var/lib/etcd/pki/server.key get /registry/secrets/default/kms-upgrade-marker -w json
+containers=$(ctr -n k8s.io c ls)
+tasks=$(ctr -n k8s.io t ls)
+etcd=
+while read -r id image runtime; do
+  case $image in */etcd-io/etcd:*|*/etcd-io/etcd@*) ;; *) continue ;; esac
+  while read -r task pid state; do
+    [[ $id == "$task" && $state == RUNNING ]] || continue
+    [[ -z $etcd ]] || { echo 'multiple running etcd containers' >&2; exit 1; }
+    etcd=$id
+  done <<< "$tasks"
+done <<< "$containers"
+[[ -n $etcd ]] || { echo 'no running etcd container' >&2; exit 1; }
+exec ctr -n k8s.io t exec --exec-id "kms-marker-$$" "$etcd" etcdctl --command-timeout=10s --cacert=/var/lib/etcd/pki/ca.crt --cert=/var/lib/etcd/pki/server.crt --key=/var/lib/etcd/pki/server.key get /registry/secrets/default/kms-upgrade-marker -w json
 EOF`
 	ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
 	for _, m := range machines {
@@ -602,8 +627,20 @@ func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest, client kuber
 				t.Logf("rollout Machine %s bootstrap image: %s", m.Name, image)
 			}
 			const observation = `sudo sheltie <<'EOF'
+set -euo pipefail
 if test -S /var/run/kmsplugin/socket.sock; then echo "KMS socket present"; else echo "KMS socket absent"; fi
-journalctl -b -u host-containers@kubeadm-bootstrap.service --no-pager -o cat | grep -E 'check failed at.*(readyz|livez)|cache is not ready.*resource="secrets"|kube-apiserver is not healthy' | tail -12
+journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o cat | {
+  ready=0 live=0 secrets=0 unhealthy=0
+  while IFS= read -r line; do
+    case $line in
+      *'check failed at'*readyz*) ((ready+=1)) ;;
+      *'check failed at'*livez*) ((live+=1)) ;;
+      *'cache is not ready'*'resource="secrets"'*) ((secrets+=1)) ;;
+      *'kube-apiserver is not healthy'*) ((unhealthy+=1)) ;;
+    esac
+  done
+  printf 'bootstrap journal: readyzFailures=%d livezFailures=%d secretCacheErrors=%d unhealthyAPIServer=%d\n' "$ready" "$live" "$secrets" "$unhealthy"
+}
 EOF`
 			ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
 			out, err := ssh.RunCommand(sshCtx, framework.SSHKeyPath, "ec2-user", addr.Address, observation)
