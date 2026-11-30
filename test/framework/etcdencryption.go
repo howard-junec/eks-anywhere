@@ -1,6 +1,7 @@
 package framework
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rsa"
@@ -11,17 +12,21 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
+	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
+	"github.com/aws/aws-sdk-go/service/s3"
 	jose "github.com/go-jose/go-jose/v3"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/aws/eks-anywhere/internal/pkg/api"
-	"github.com/aws/eks-anywhere/internal/pkg/s3"
 	"github.com/aws/eks-anywhere/pkg/api/v1alpha1"
 	"github.com/aws/eks-anywhere/pkg/constants"
 	"github.com/aws/eks-anywhere/pkg/templater"
@@ -49,10 +54,6 @@ var podIdentityWebhookManifest string
 
 //go:embed config/aws-kms-encryption-provider.yaml
 var kmsProviderManifest string
-
-type keyResponse struct {
-	Keys []jose.JSONWebKey `json:"keys"`
-}
 
 // etcdEncryptionTestVars stores all the environment variables needed by etcd encryption tests.
 type etcdEncryptionTestVars struct {
@@ -178,6 +179,14 @@ func getSSHUsernameByProvider(provider string) string {
 // - Deploying Pod Identity Webhook.
 // - Deploying AWS KMS Provider.
 func (e *ClusterE2ETest) PostClusterCreateEtcdEncryptionSetup() {
+	e.PrepareEtcdEncryptionIRSA()
+	if err := e.deployKMSProvider(context.Background(), getEtcdEncryptionVarsFromEnv()); err != nil {
+		e.T.Fatal(err)
+	}
+}
+
+// PrepareEtcdEncryptionIRSA registers the cluster signer and installs the pod identity webhook.
+func (e *ClusterE2ETest) PrepareEtcdEncryptionIRSA() {
 	ctx := context.Background()
 	envVars := getEtcdEncryptionVarsFromEnv()
 	awsSession, err := session.NewSession(&aws.Config{
@@ -191,14 +200,7 @@ func (e *ClusterE2ETest) PostClusterCreateEtcdEncryptionSetup() {
 		e.T.Fatal(err)
 	}
 
-	// register cleanup step to remove the keys from s3 after the test is done
-	e.T.Cleanup(e.cleanupKeysFromOIDCConfig)
-
 	if err := e.deployPodIdentityWebhook(ctx, envVars); err != nil {
-		e.T.Fatal(err)
-	}
-
-	if err := e.deployKMSProvider(ctx, envVars); err != nil {
 		e.T.Fatal(err)
 	}
 }
@@ -208,7 +210,7 @@ func (e *ClusterE2ETest) cleanupKeysFromOIDCConfig() {
 	e.T.Log("Removing cluster's key from the IAM OIDC config")
 	data, err := os.ReadFile(fmt.Sprintf(keyIDFilenameFormat, e.ClusterName))
 	if err != nil {
-		e.T.Logf("failed to read key ID from file, skipping cleanup: %v", err)
+		e.T.Errorf("failed to read this cluster's JWKS key ID: %v", err)
 		return
 	}
 
@@ -220,44 +222,10 @@ func (e *ClusterE2ETest) cleanupKeysFromOIDCConfig() {
 		e.T.Fatalf("creating aws session for cleanup: %v", err)
 	}
 
-	// download the current keys json from S3 to add the current cluster's cert
-	content, err := s3.Download(awsSession, keysFilename, envVars.S3Bucket)
-	if err != nil {
-		e.T.Logf("downloading %s from s3: %v", keysFilename, err)
-		return
-	}
-
-	resp := &keyResponse{}
-	if err = json.Unmarshal(content, resp); err != nil {
-		e.T.Logf("unmarshaling %s into json: %v", keysFilename, err)
-		return
-	}
-
-	keyID := string(data)
-	index := -1
-	for i, key := range resp.Keys {
-		if strings.EqualFold(keyID, key.KeyID) {
-			index = i
-			break
-		}
-	}
-
-	if index >= 0 {
-		resp = &keyResponse{
-			Keys: append(resp.Keys[0:index], resp.Keys[index+1:]...),
-		}
-
-		keysJSON, err := json.MarshalIndent(resp, "", "    ")
-		if err != nil {
-			e.T.Logf("marshaling keys.json: %v", err)
-			return
-		}
-
-		// upload the modified keys json to s3 with the public read access
-		if err = s3.Upload(awsSession, keysJSON, keysFilename, envVars.S3Bucket, s3.WithPublicRead()); err != nil {
-			e.T.Logf("upload new keys.json to s3: %v", err)
-			return
-		}
+	if err := updateClusterJWKS(context.Background(), awsSession, envVars.S3Bucket, string(data), nil); err != nil {
+		e.T.Errorf("removing this cluster's JWKS entry: %v", err)
+	} else {
+		e.T.Logf("JWKS cleanup verified for cluster %s", e.ClusterName)
 	}
 }
 
@@ -315,38 +283,102 @@ func (e *ClusterE2ETest) addClusterCertToIrsaOidcProvider(ctx context.Context, e
 		return err
 	}
 
-	// download the current keys json from S3 to add the current cluster's cert
-	content, err := s3.Download(awsSession, keysFilename, envVars.S3Bucket)
-	if err != nil {
-		return fmt.Errorf("downloading %s from s3: %v", keysFilename, err)
-	}
-
-	resp := &keyResponse{}
-	if err = json.Unmarshal(content, resp); err != nil {
-		return fmt.Errorf("unmarshaling %s into json: %v", keysFilename, err)
-	}
-
 	newKey, err := getJSONWebKeyFromCertFile(saCert)
 	if err != nil {
 		return err
 	}
-	resp.Keys = append(resp.Keys, *newKey)
-
-	keysJSON, err := json.MarshalIndent(resp, "", "    ")
-	if err != nil {
-		return fmt.Errorf("marshaling keys.json: %v", err)
+	if err := os.WriteFile(fmt.Sprintf(keyIDFilenameFormat, e.ClusterName), []byte(newKey.KeyID), 0600); err != nil {
+		return fmt.Errorf("saving this cluster's JWKS key ID: %w", err)
 	}
+	e.T.Logf("JWKS case key=%s cluster=%s", newKey.KeyID, e.ClusterName)
+	// A successful write can still lose its response; register cleanup before sending it.
+	e.T.Cleanup(e.cleanupKeysFromOIDCConfig)
+	return updateClusterJWKS(ctx, awsSession, envVars.S3Bucket, newKey.KeyID, newKey)
+}
 
-	if err := os.WriteFile(fmt.Sprintf(keyIDFilenameFormat, e.ClusterName), []byte(newKey.KeyID), os.ModeAppend); err != nil {
-		return fmt.Errorf("writing OIDC key ID to file: %v", err)
+// updateClusterJWKS changes only this ephemeral cluster's key. A stale read never
+// overwrites another test's edit to the shared JWKS object.
+func updateClusterJWKS(ctx context.Context, sess *session.Session, bucket, kid string, add *jose.JSONWebKey) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	client := s3.New(sess)
+	for attempt := 0; attempt <= 8; attempt++ {
+		obj, err := client.GetObjectWithContext(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(keysFilename)})
+		if err != nil {
+			return err
+		}
+		raw, err := io.ReadAll(obj.Body)
+		obj.Body.Close()
+		if err != nil {
+			return err
+		}
+		if aws.StringValue(obj.ETag) == "" {
+			return errors.New("S3 returned no JWKS ETag")
+		}
+		var set map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &set); err != nil {
+			return err
+		}
+		var keys []json.RawMessage
+		if err := json.Unmarshal(set["keys"], &keys); err != nil {
+			return err
+		}
+		var kept []json.RawMessage
+		found := false
+		for _, entry := range keys {
+			var meta struct {
+				Kid string `json:"kid"`
+			}
+			if err := json.Unmarshal(entry, &meta); err != nil {
+				return err
+			}
+			if meta.Kid == kid {
+				found = true
+				if add == nil {
+					continue
+				}
+			}
+			kept = append(kept, entry)
+		}
+		if (add != nil) == found {
+			return nil
+		}
+		if attempt == 8 {
+			break
+		}
+		if add != nil {
+			entry, err := json.Marshal(add)
+			if err != nil {
+				return err
+			}
+			kept = append(kept, entry)
+		}
+		if kept == nil {
+			kept = []json.RawMessage{}
+		}
+		set["keys"], err = json.Marshal(kept)
+		if err != nil {
+			return err
+		}
+		buf, err := json.Marshal(set)
+		if err != nil {
+			return err
+		}
+		_, err = client.PutObjectWithContext(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucket), Key: aws.String(keysFilename), Body: bytes.NewReader(buf),
+			ACL: aws.String(s3.ObjectCannedACLPublicRead), ContentType: obj.ContentType,
+			CacheControl: obj.CacheControl, Metadata: obj.Metadata,
+		}, request.WithSetRequestHeaders(map[string]string{"If-Match": *obj.ETag}))
+		if err == nil {
+			// Re-read to verify the requested key state, including cleanup of the last key.
+			continue
+		}
+		var conflict awserr.RequestFailure
+		if !errors.As(err, &conflict) || (conflict.StatusCode() != 409 && conflict.StatusCode() != 412) {
+			return err
+		}
 	}
-
-	// upload the modified keys json to s3 with the public read access
-	if err = s3.Upload(awsSession, keysJSON, keysFilename, envVars.S3Bucket, s3.WithPublicRead()); err != nil {
-		return fmt.Errorf("upload new keys.json to s3: %v", err)
-	}
-
-	return nil
+	return errors.New("shared JWKS changed during eight conditional write attempts")
 }
 
 func (e *ClusterE2ETest) getClusterSACert(ctx context.Context) ([]byte, error) {

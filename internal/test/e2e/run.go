@@ -296,8 +296,13 @@ func (e *E2ESession) runTests(regex string) (testCommandResult *testCommandResul
 	goVersion := runtime.Version()
 	command := fmt.Sprintf("GOVERSION=%s gotestsum --junitfile=junit-testing.xml --raw-command --format=standard-verbose --hide-summary=all --ignore-non-json-output-lines -- test2json -t -p e2e ./bin/e2e.test -test.v", goVersion)
 
+	timeout := e2eTimeout
+	if strings.Trim(regex, "^$") == "TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade" {
+		// This test creates a cluster and performs two complete control-plane rollouts before cleanup.
+		timeout = 250 * time.Minute
+	}
 	if regex != "" {
-		command = fmt.Sprintf("%s -test.run \"^(%s)$\" -test.timeout %s", command, regex, e2eTimeout)
+		command = fmt.Sprintf("%s -test.run \"^(%s)$\" -test.timeout %s", command, regex, timeout)
 	}
 
 	command = e.commandWithEnvVars(command)
@@ -309,7 +314,7 @@ func (e *E2ESession) runTests(regex string) (testCommandResult *testCommandResul
 		e.logger.V(4),
 		e.instanceId,
 		command,
-		e2eTimeout+e2eSSMTimeoutPadding,
+		timeout+e2eSSMTimeoutPadding,
 		opt,
 	)
 	if err != nil {

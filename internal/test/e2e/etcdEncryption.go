@@ -20,7 +20,7 @@ func (e *E2ESession) setupEtcdEncryption(testRegex string) error {
 		return nil
 	}
 
-	for _, eVar := range e2etests.RequiredEtcdEncryptionEnvVars() {
+	for _, eVar := range append(e2etests.RequiredEtcdEncryptionEnvVars(), "T_KMS_KEY_REGION", "T_KMS_UPGRADE_BUNDLE") {
 		if val, ok := os.LookupEnv(eVar); ok {
 			e.testEnvVars[eVar] = val
 		}

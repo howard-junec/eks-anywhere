@@ -313,6 +313,22 @@ func (p *platformAwareRelease) binaryUri() (binaryUri string, err error) {
 	}
 }
 
+// GetProductionRelease returns an exact CLI release from the production manifest.
+func GetProductionRelease(version string) (*releasev1alpha1.EksARelease, error) {
+	manifest, err := prodReleases()
+	if err != nil {
+		return nil, err
+	}
+	release, err := releases.ReleaseForVersion(manifest, version)
+	if err != nil {
+		return nil, err
+	}
+	if release == nil || release.Version != version {
+		return nil, fmt.Errorf("production manifest does not contain EKS-A %s", version)
+	}
+	return release, nil
+}
+
 func prodReleases() (release *releasev1alpha1.Release, err error) {
 	return getReleases(prodReleasesManifest)
 }
