@@ -19,6 +19,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
@@ -26,7 +27,10 @@ import (
 
 	"github.com/aws/eks-anywhere/internal/pkg/api"
 	"github.com/aws/eks-anywhere/pkg/api/v1alpha1"
+	"github.com/aws/eks-anywhere/pkg/cluster"
 	"github.com/aws/eks-anywhere/pkg/executables"
+	"github.com/aws/eks-anywhere/pkg/files"
+	"github.com/aws/eks-anywhere/pkg/manifests/bundles"
 	releasev1 "github.com/aws/eks-anywhere/release/api/v1alpha1"
 	"github.com/aws/eks-anywhere/test/framework"
 )
@@ -101,6 +105,7 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 		api.VSphereToConfigFiller(api.WithTemplateForAllMachines("")))
 	cleanupCLI = framework.ExecuteWithEksaRelease(target)
 	opts := []framework.CommandOpt{cleanupCLI, framework.WithControlPlaneWaitTimeout("18m"), framework.WithPerMachineWaitTimeout("12m")}
+	targetManifest := target.BundleManifestUrl
 	if override := os.Getenv("T_KMS_UPGRADE_BUNDLE"); override != "" {
 		override = filepath.Clean(override)
 		if override != "bin/local-bundle-release.yaml" {
@@ -110,11 +115,36 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 			t.Fatal(err)
 		}
 		opts = append(opts, framework.WithBundlesOverride(override))
+		targetManifest = override
+	}
+	manifest, err := bundles.Read(files.NewReader(), targetManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := cluster.GetVersionsBundle(v1alpha1.Kube136, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantImage := version.BottleRocketHostContainers.KubeadmBootstrap.URI
+	if wantImage == "" {
+		t.Fatal("target bundle contains no Bottlerocket bootstrap image for Kubernetes 1.36")
 	}
 	finalUpgrade = true
 	t.Log("KMS_UPGRADE_TARGET_STARTED: upgrading to v0.26.5 / Kubernetes 1.36")
 	fixture.UpgradeCluster(append(opts, limitKMSCommand("65m"))...)
-	waitForKMSNodes(t, client, "1.36", "1.68.1", previous)
+	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", previous)
+	for _, node := range replacements {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		image, err := readKMSJoinImage(ctx, kmsNodeIP(t, node))
+		cancel()
+		if err != nil {
+			t.Fatalf("reading bootstrap image on node %s: %v", node.Name, err)
+		}
+		if image != wantImage {
+			t.Fatalf("node %s bootstrap image %q does not match target bundle %q", node.Name, image, wantImage)
+		}
+		t.Logf("KMS_UPGRADE_JOIN_IMAGE_VERIFIED node=%s uid=%s image=%s", node.Name, node.UID, image)
+	}
 	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36")
 	t.Log("KMS_UPGRADE_TARGET_VERIFIED: two replacement 1.36 control planes and the original encrypted marker")
 }
@@ -215,9 +245,9 @@ func hasIRSA(p *corev1.Pod) bool {
 	return false
 }
 
-func waitForKMSNodes(t *testing.T, client kubernetes.Interface, minor, osVersion string, previous map[string]bool) map[string]bool {
+func waitForKMSNodes(t *testing.T, client kubernetes.Interface, minor, osVersion string, previous map[string]*corev1.Node) map[string]*corev1.Node {
 	t.Helper()
-	var ids map[string]bool
+	var ids map[string]*corev1.Node
 	var last string
 	wantOS := "Bottlerocket OS " + osVersion + " "
 	err := wait.PollUntilContextTimeout(context.Background(), 10*time.Second, 8*time.Minute, true, func(ctx context.Context) (bool, error) {
@@ -241,20 +271,21 @@ func waitForKMSNodes(t *testing.T, client kubernetes.Interface, minor, osVersion
 				}
 			}
 		}
-		ids = map[string]bool{}
-		for _, n := range nodes.Items {
+		ids = map[string]*corev1.Node{}
+		for i := range nodes.Items {
+			n := &nodes.Items[i]
 			id := string(n.UID)
 			image := n.Status.NodeInfo
 			if !strings.HasPrefix(image.KubeletVersion, "v"+minor+".") || !strings.HasPrefix(image.OSImage, wantOS) {
 				last = fmt.Sprintf("%s reported kubelet %s, OS %s", n.Name, image.KubeletVersion, image.OSImage)
 				return false, nil
 			}
-			if id == "" || previous[id] || n.DeletionTimestamp != nil || n.Labels[kmsProvider] != "true" || !providers[n.Name] {
+			if id == "" || previous[id] != nil || n.DeletionTimestamp != nil || n.Labels[kmsProvider] != "true" || !providers[n.Name] {
 				continue
 			}
 			for _, c := range n.Status.Conditions {
 				if c.Type == corev1.NodeReady && c.Status == corev1.ConditionTrue {
-					ids[id] = true
+					ids[id] = n
 				}
 			}
 		}
@@ -265,6 +296,38 @@ func waitForKMSNodes(t *testing.T, client kubernetes.Interface, minor, osVersion
 		t.Fatalf("waiting for two Kubernetes %s / Bottlerocket %s control planes: %s: %v", minor, osVersion, last, err)
 	}
 	return ids
+}
+
+func kmsNodeIP(t *testing.T, node *corev1.Node) string {
+	t.Helper()
+	for _, a := range node.Status.Addresses {
+		if a.Type == corev1.NodeInternalIP && net.ParseIP(a.Address) != nil {
+			return a.Address
+		}
+	}
+	t.Fatalf("control plane %s has no InternalIP", node.Name)
+	return ""
+}
+
+func readKMSJoinImage(ctx context.Context, address string) (string, error) {
+	// The other host-container settings may contain bootstrap user data. Request only the image source.
+	const command = `sudo sheltie <<'EOF'
+exec apiclient get settings.host-containers.kubeadm-bootstrap.source
+EOF`
+	ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
+	out, err := ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, command)
+	if err != nil {
+		return "", err
+	}
+	var settings map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &settings); err != nil {
+		return "", err
+	}
+	image, found, err := unstructured.NestedString(settings, "settings", "host-containers", "kubeadm-bootstrap", "source")
+	if err != nil || !found || image == "" {
+		return "", fmt.Errorf("Bottlerocket did not report the kubeadm-bootstrap source")
+	}
+	return image, nil
 }
 
 func createKMSMarker(t *testing.T, client kubernetes.Interface) *corev1.Secret {
@@ -293,16 +356,7 @@ func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes
 		t.Fatalf("listing both control planes: %v", err)
 	}
 	for _, n := range nodes.Items {
-		var address string
-		for _, a := range n.Status.Addresses {
-			if a.Type == corev1.NodeInternalIP {
-				address = a.Address
-				break
-			}
-		}
-		if net.ParseIP(address) == nil {
-			t.Fatalf("control plane %s has no InternalIP", n.Name)
-		}
+		address := kmsNodeIP(t, &n)
 		endpoint := "--server=https://" + net.JoinHostPort(address, "6443")
 		args := []string{"--kubeconfig", f.KubeconfigFilePath(), endpoint, "--request-timeout=10s"}
 		out, err := f.KubectlClient.ExecuteCommand(ctx, append(args, "get", "--raw", "/readyz")...)
@@ -395,6 +449,12 @@ func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest) {
 				t.Logf("rollout Machine %s %s: %s %v", m.Name, path, strings.TrimSpace(out.String()), err)
 			}
 			if strings.HasPrefix(m.Spec.Version, "v1.36.") {
+				image, err := readKMSJoinImage(ctx, addr.Address)
+				if err != nil {
+					t.Logf("target Machine %s bootstrap image unavailable: %v", m.Name, err)
+				} else {
+					t.Logf("target Machine %s bootstrap image: %s", m.Name, image)
+				}
 				const observation = `sudo sheltie <<'EOF'
 if test -S /var/run/kmsplugin/socket.sock; then echo "KMS socket present"; else echo "KMS socket absent"; fi
 journalctl -b -u host-containers@kubeadm-bootstrap.service --no-pager -o cat | grep -E 'check failed at.*(readyz|livez)|cache is not ready.*resource="secrets"|kube-apiserver is not healthy' | tail -12
