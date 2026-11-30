@@ -53,7 +53,7 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	t.Setenv(framework.CleanupResourcesVar, "true")
 	fixture := framework.NewClusterE2ETest(t, framework.NewVSphere(t), framework.WithPodIamConfig(),
 		framework.WithClusterFiller(api.WithKubernetesVersion(v1alpha1.Kube135), api.WithExternalEtcdTopology(3),
-			api.WithControlPlaneCount(2), api.WithControlPlaneLabel(kmsProvider, "true"), api.WithWorkerNodeCount(2)))
+			api.WithControlPlaneCount(1), api.WithControlPlaneLabel(kmsProvider, "true"), api.WithWorkerNodeCount(2)))
 	fixture.OSFamily = v1alpha1.Bottlerocket
 	oldCLI := framework.ExecuteWithEksaRelease(source)
 	fixture.GenerateClusterConfigForVersion(source.Version, "", oldCLI)
@@ -64,10 +64,14 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 			c.Spec.WorkerNodeGroupConfigurations = append(c.Spec.WorkerNodeGroupConfigurations, *group)
 		}))
 	cleanupCLI := oldCLI
-	finalUpgrade := false
+	stage := "source-create"
+	var client kubernetes.Interface
 	defer func() {
-		if t.Failed() && finalUpgrade {
-			logKMSUpgradeHealth(t, fixture)
+		if t.Failed() {
+			t.Logf("KMS_UPGRADE_FAILED_STAGE stage=%s", stage)
+			if client != nil {
+				logKMSUpgradeHealth(t, fixture, client, stage)
+			}
 		}
 		// A partial create may have only VMs. The framework's registered cleanup also
 		// removes VMs owned by this cluster when no kubeconfig exists or CLI deletion fails.
@@ -81,24 +85,34 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 		t.Fatal(err)
 	}
 	cfg.Timeout = 20 * time.Second
-	client, err := kubernetes.NewForConfig(cfg)
+	kubeClient, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	client = kubeClient
+	stage = "source-provider"
 	fixture.PrepareEtcdEncryptionIRSA()
 	installIRSAProvider(t, client)
-	waitForKMSNodes(t, client, "1.35", "1.64.0", nil)
+	original := waitForKMSNodes(t, client, "1.35", "1.64.0", 1, nil)
 
-	// Enable encryption on the old release before writing the marker. This itself replaces the control planes.
+	// Enable encryption on the stock release, then scale to the two-control-plane upgrade topology.
 	cache := int32(5000)
 	timeout := metav1.Duration{Duration: 10 * time.Second}
 	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithEtcdEncryptionFiller(&v1alpha1.KMS{
 		Name: "kms-config", SocketListenAddress: "unix://" + kmsSocket, CacheSize: &cache, Timeout: &timeout,
 	}, []string{"secrets"})))
-	fixture.UpgradeCluster(oldCLI, framework.WithControlPlaneWaitTimeout("18m"), limitKMSCommand("60m"))
-	previous := waitForKMSNodes(t, client, "1.35", "1.64.0", nil)
+	stage = "source-enable-kms"
+	t.Log("KMS_UPGRADE_SOURCE_ENCRYPTION_STARTED: single 1.35 control plane and IRSA provider are Ready")
+	fixture.UpgradeCluster(oldCLI, framework.WithControlPlaneWaitTimeout("18m"), limitKMSCommand("40m"))
+	waitForKMSNodes(t, client, "1.35", "1.64.0", 1, original)
 	marker := createKMSMarker(t, client)
-	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35")
+	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35", 1)
+	stage = "source-scale-to-two"
+	t.Log("KMS_UPGRADE_SOURCE_SCALE_STARTED: first 1.35 control plane reads the encrypted marker")
+	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithControlPlaneCount(2)))
+	fixture.UpgradeCluster(oldCLI, framework.WithControlPlaneWaitTimeout("18m"), limitKMSCommand("35m"))
+	previous := waitForKMSNodes(t, client, "1.35", "1.64.0", 2, nil)
+	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35", 2)
 	t.Log("KMS_UPGRADE_SOURCE_VERIFIED: two 1.35 control planes with IRSA providers and an etcd KMS v1 marker")
 
 	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithKubernetesVersion(v1alpha1.Kube136)),
@@ -129,10 +143,10 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	if wantImage == "" {
 		t.Fatal("target bundle contains no Bottlerocket bootstrap image for Kubernetes 1.36")
 	}
-	finalUpgrade = true
+	stage = "target-upgrade"
 	t.Log("KMS_UPGRADE_TARGET_STARTED: upgrading to v0.26.5 / Kubernetes 1.36")
 	fixture.UpgradeCluster(append(opts, limitKMSCommand("65m"))...)
-	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", previous)
+	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", 2, previous)
 	for _, node := range replacements {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		image, err := readKMSJoinImage(ctx, kmsNodeIP(t, node))
@@ -145,7 +159,7 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 		}
 		t.Logf("KMS_UPGRADE_JOIN_IMAGE_VERIFIED node=%s uid=%s image=%s", node.Name, node.UID, image)
 	}
-	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36")
+	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36", 2)
 	t.Log("KMS_UPGRADE_TARGET_VERIFIED: two replacement 1.36 control planes and the original encrypted marker")
 }
 
@@ -245,7 +259,7 @@ func hasIRSA(p *corev1.Pod) bool {
 	return false
 }
 
-func waitForKMSNodes(t *testing.T, client kubernetes.Interface, minor, osVersion string, previous map[string]*corev1.Node) map[string]*corev1.Node {
+func waitForKMSNodes(t *testing.T, client kubernetes.Interface, minor, osVersion string, count int, previous map[string]*corev1.Node) map[string]*corev1.Node {
 	t.Helper()
 	var ids map[string]*corev1.Node
 	var last string
@@ -290,10 +304,13 @@ func waitForKMSNodes(t *testing.T, client kubernetes.Interface, minor, osVersion
 			}
 		}
 		last = fmt.Sprintf("control planes=%d, ready IRSA provider nodes=%d, matching Ready nodes=%d", len(nodes.Items), len(providers), len(ids))
-		return len(nodes.Items) == 2 && len(ids) == 2 && len(providers) == 2, nil
+		return len(nodes.Items) == count && len(ids) == count && len(providers) == count, nil
 	})
 	if err != nil {
-		t.Fatalf("waiting for two Kubernetes %s / Bottlerocket %s control planes: %s: %v", minor, osVersion, last, err)
+		t.Fatalf("waiting for %d Kubernetes %s / Bottlerocket %s control planes: %s: %v", count, minor, osVersion, last, err)
+	}
+	for _, node := range ids {
+		t.Logf("KMS control plane Ready node=%s uid=%s kubelet=%s providerReady=true", node.Name, node.UID, node.Status.NodeInfo.KubeletVersion)
 	}
 	return ids
 }
@@ -343,7 +360,7 @@ func createKMSMarker(t *testing.T, client kubernetes.Interface) *corev1.Secret {
 	return s
 }
 
-func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes.Interface, want *corev1.Secret, release, minor string) {
+func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes.Interface, want *corev1.Secret, release, minor string, count int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -352,8 +369,11 @@ func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes
 		t.Fatalf("live cluster does not have EKS-A %s and Kubernetes %s", release, minor)
 	}
 	nodes, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: "node-role.kubernetes.io/control-plane"})
-	if err != nil || len(nodes.Items) != 2 {
-		t.Fatalf("listing both control planes: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes.Items) != count {
+		t.Fatalf("expected %d control planes, found %d", count, len(nodes.Items))
 	}
 	for _, n := range nodes.Items {
 		address := kmsNodeIP(t, &n)
@@ -423,10 +443,26 @@ EOF`
 	t.Fatal("no external etcd Machine with an IP address")
 }
 
-func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest) {
+func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest, client kubernetes.Interface, stage string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	pods, err := client.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{LabelSelector: "app=" + kmsProvider})
+	if err != nil {
+		t.Logf("unable to inspect KMS provider pods: %v", err)
+	} else {
+		for _, p := range pods.Items {
+			for _, c := range p.Status.ContainerStatuses {
+				reason := ""
+				if c.State.Waiting != nil {
+					reason = c.State.Waiting.Reason
+				} else if c.State.Terminated != nil {
+					reason = c.State.Terminated.Reason
+				}
+				t.Logf("KMS provider node=%s phase=%s ready=%t irsa=%t restarts=%d reason=%s", p.Spec.NodeName, p.Status.Phase, c.Ready, hasIRSA(&p), c.RestartCount, reason)
+			}
+		}
+	}
 	machines, err := f.KubectlClient.GetCAPIMachines(ctx, f.Cluster(), f.ClusterName)
 	if err != nil {
 		t.Logf("unable to inspect rollout Machines: %v", err)
@@ -436,9 +472,17 @@ func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest) {
 		if _, ok := m.Labels["cluster.x-k8s.io/control-plane"]; !ok {
 			continue
 		}
-		t.Logf("rollout Machine %s version=%s nodeRef=%s", m.Name, m.Spec.Version, m.Status.NodeRef.Name)
+		t.Logf("rollout Machine %s version=%s nodeRef=%s stage=%s phase=%s deleting=%t", m.Name, m.Spec.Version, m.Status.NodeRef.Name, stage, m.Status.Phase, m.DeletionTimestamp != nil)
 		for _, c := range m.Status.Conditions {
-			t.Logf("  %s=%s reason=%s", c.Type, c.Status, c.Reason)
+			t.Logf("rollout Machine %s condition=%s status=%s reason=%s", m.Name, c.Type, c.Status, c.Reason)
+		}
+		if d := m.Status.Deletion; d != nil {
+			t.Logf("rollout Machine %s drainStarted=%t volumeDetachStarted=%t", m.Name, !d.NodeDrainStartTime.IsZero(), !d.WaitForNodeVolumeDetachStartTime.IsZero())
+		}
+	}
+	for _, m := range machines {
+		if _, ok := m.Labels["cluster.x-k8s.io/control-plane"]; !ok {
+			continue
 		}
 		for _, addr := range m.Status.Addresses {
 			if net.ParseIP(addr.Address) == nil {
@@ -448,21 +492,21 @@ func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest) {
 				out, err := f.KubectlClient.ExecuteCommand(ctx, "--kubeconfig", f.KubeconfigFilePath(), "--request-timeout=4s", "--server=https://"+net.JoinHostPort(addr.Address, "6443"), "get", "--raw", path)
 				t.Logf("rollout Machine %s %s: %s %v", m.Name, path, strings.TrimSpace(out.String()), err)
 			}
-			if strings.HasPrefix(m.Spec.Version, "v1.36.") {
-				image, err := readKMSJoinImage(ctx, addr.Address)
-				if err != nil {
-					t.Logf("target Machine %s bootstrap image unavailable: %v", m.Name, err)
-				} else {
-					t.Logf("target Machine %s bootstrap image: %s", m.Name, image)
-				}
-				const observation = `sudo sheltie <<'EOF'
+			sshCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+			image, err := readKMSJoinImage(sshCtx, addr.Address)
+			if err != nil {
+				t.Logf("rollout Machine %s bootstrap image unavailable: %v", m.Name, err)
+			} else {
+				t.Logf("rollout Machine %s bootstrap image: %s", m.Name, image)
+			}
+			const observation = `sudo sheltie <<'EOF'
 if test -S /var/run/kmsplugin/socket.sock; then echo "KMS socket present"; else echo "KMS socket absent"; fi
 journalctl -b -u host-containers@kubeadm-bootstrap.service --no-pager -o cat | grep -E 'check failed at.*(readyz|livez)|cache is not ready.*resource="secrets"|kube-apiserver is not healthy' | tail -12
 EOF`
-				ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
-				out, err := ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", addr.Address, observation)
-				t.Logf("target Machine %s bootstrap observations: %s %v", m.Name, strings.TrimSpace(out), err)
-			}
+			ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
+			out, err := ssh.RunCommand(sshCtx, framework.SSHKeyPath, "ec2-user", addr.Address, observation)
+			stop()
+			t.Logf("rollout Machine %s bootstrap observations: %s %v", m.Name, strings.TrimSpace(out), err)
 			break
 		}
 	}
