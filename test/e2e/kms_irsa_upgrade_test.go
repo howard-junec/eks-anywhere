@@ -45,6 +45,15 @@ const (
 )
 
 func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *testing.T) {
+	runBottlerocketKMSIRSAUpgrade(t, false)
+}
+
+func TestVSphereKubernetes135To136BottlerocketKMSIRSAStackedEtcdUpgrade(t *testing.T) {
+	runBottlerocketKMSIRSAUpgrade(t, true)
+}
+
+func runBottlerocketKMSIRSAUpgrade(t *testing.T, stacked bool) {
+	t.Helper()
 	source := kmsTestRelease(t, "v0.26.1", 124)
 	target := kmsTestRelease(t, "v0.26.5", 132)
 	if os.Getenv("T_KMS_SOCKET") != kmsSocket || os.Getenv("T_KMS_KEY_REGION") == "" {
@@ -53,8 +62,14 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	// Only the final upgrade may use a candidate bundle. Both source stages use the published release.
 	t.Setenv(framework.BundlesOverrideVar, "false")
 	t.Setenv(framework.CleanupResourcesVar, "true")
+	topology := api.WithExternalEtcdTopology(3)
+	controlPlanes := 2
+	if stacked {
+		topology = api.WithStackedEtcdTopology()
+		controlPlanes = 3
+	}
 	fixture := framework.NewClusterE2ETest(t, framework.NewVSphere(t), framework.WithPodIamConfig(),
-		framework.WithClusterFiller(api.WithKubernetesVersion(v1alpha1.Kube135), api.WithExternalEtcdTopology(3),
+		framework.WithClusterFiller(api.WithKubernetesVersion(v1alpha1.Kube135), topology,
 			api.WithControlPlaneCount(1), api.WithControlPlaneLabel(kmsProvider, "true"), api.WithWorkerNodeCount(2)))
 	fixture.OSFamily = v1alpha1.Bottlerocket
 	oldCLI := framework.ExecuteWithEksaRelease(source)
@@ -97,7 +112,7 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	installIRSAProvider(t, client)
 	original := waitForKMSNodes(t, client, "1.35", "1.64.0", 1, nil)
 
-	// Enable encryption on the stock release, then scale to the two-control-plane upgrade topology.
+	// Enable encryption on the stock release before scaling to the desired upgrade topology.
 	cache := int32(5000)
 	timeout := metav1.Duration{Duration: 10 * time.Second}
 	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithEtcdEncryptionFiller(&v1alpha1.KMS{
@@ -108,14 +123,14 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	fixture.UpgradeCluster(oldCLI, framework.WithControlPlaneWaitTimeout("18m"), limitKMSCommand("40m"))
 	waitForKMSNodes(t, client, "1.35", "1.64.0", 1, original)
 	marker := createKMSMarker(t, client)
-	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35", 1)
-	stage = "source-scale-to-two"
+	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35", 1, stacked)
+	stage = "source-scale"
 	t.Log("KMS_UPGRADE_SOURCE_SCALE_STARTED: first 1.35 control plane reads the encrypted marker")
-	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithControlPlaneCount(2)))
+	fixture.UpdateClusterConfig(api.ClusterToConfigFiller(api.WithControlPlaneCount(controlPlanes)))
 	fixture.UpgradeCluster(oldCLI, framework.WithControlPlaneWaitTimeout("18m"), limitKMSCommand("35m"))
-	previous := waitForKMSNodes(t, client, "1.35", "1.64.0", 2, nil)
-	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35", 2)
-	t.Log("KMS_UPGRADE_SOURCE_VERIFIED: two 1.35 control planes with IRSA providers and an etcd KMS v1 marker")
+	previous := waitForKMSNodes(t, client, "1.35", "1.64.0", controlPlanes, nil)
+	checkKMSMarker(t, fixture, client, marker, source.Version, "1.35", controlPlanes, stacked)
+	t.Logf("KMS_UPGRADE_SOURCE_VERIFIED: %d 1.35 control planes with IRSA providers and an etcd KMS v1 marker", controlPlanes)
 
 	cleanupCLI = framework.ExecuteWithEksaRelease(target)
 	opts := []framework.CommandOpt{cleanupCLI, framework.WithControlPlaneWaitTimeout("18m"), framework.WithPerMachineWaitTimeout("12m")}
@@ -159,7 +174,7 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	stage = "target-upgrade"
 	t.Log("KMS_UPGRADE_TARGET_STARTED: upgrading to v0.26.5 / Kubernetes 1.36")
 	fixture.UpgradeCluster(append(opts, limitKMSCommand("65m"))...)
-	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", 2, previous)
+	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", controlPlanes, previous)
 	for _, node := range replacements {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		image, err := readKMSJoinImage(ctx, kmsNodeIP(t, node))
@@ -173,8 +188,8 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 		t.Logf("KMS_UPGRADE_JOIN_IMAGE_VERIFIED node=%s uid=%s image=%s", node.Name, node.UID, image)
 		verifyKMSJoinEndpoint(t, client, node, wantImage != stockImage)
 	}
-	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36", 2)
-	t.Log("KMS_UPGRADE_TARGET_VERIFIED: two replacement 1.36 control planes and the original encrypted marker")
+	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36", controlPlanes, stacked)
+	t.Logf("KMS_UPGRADE_TARGET_VERIFIED: %d replacement 1.36 control planes and the original encrypted marker", controlPlanes)
 }
 
 func kmsTestRelease(t *testing.T, version string, number int) *releasev1.EksARelease {
@@ -509,13 +524,16 @@ func createKMSMarker(t *testing.T, client kubernetes.Interface) *corev1.Secret {
 	return s
 }
 
-func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes.Interface, want *corev1.Secret, release, minor string, count int) {
+func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes.Interface, want *corev1.Secret, release, minor string, count int, stacked bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	live := f.GetEKSACluster()
 	if live.Spec.EksaVersion == nil || string(*live.Spec.EksaVersion) != release || string(live.Spec.KubernetesVersion) != minor {
 		t.Fatalf("live cluster does not have EKS-A %s and Kubernetes %s", release, minor)
+	}
+	if (live.Spec.ExternalEtcdConfiguration == nil) != stacked {
+		t.Fatalf("unexpected live etcd configuration for Kubernetes %s (expected stacked=%t)", minor, stacked)
 	}
 	nodes, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: "node-role.kubernetes.io/control-plane"})
 	if err != nil {
@@ -541,6 +559,14 @@ func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes
 			t.Fatalf("%s API server failed to read the original marker", n.Name)
 		}
 		t.Logf("%s Ready; %s, %s, KMS marker readable", n.Name, n.Status.NodeInfo.KubeletVersion, n.Status.NodeInfo.OSImage)
+		if stacked {
+			subtest := fmt.Sprintf("stacked-%s-%d-voters/%s", minor, count, n.Name)
+			if !t.Run(subtest, func(t *testing.T) {
+				checkStackedKMSMember(t, ctx, f, client, n.Name, want, count)
+			}) {
+				t.FailNow()
+			}
+		}
 	}
 	s, err := client.CoreV1().Secrets("default").Get(ctx, kmsMarker, metav1.GetOptions{})
 	if err != nil {
@@ -548,6 +574,9 @@ func checkKMSMarker(t *testing.T, f *framework.ClusterE2ETest, client kubernetes
 	}
 	if s.UID != want.UID || !bytes.Equal(s.Data["marker"], want.Data["marker"]) {
 		t.Fatal("KMS marker UID or contents changed")
+	}
+	if stacked {
+		return
 	}
 	machines, err := f.KubectlClient.GetCAPIMachines(ctx, f.Cluster(), f.ClusterName)
 	if err != nil {
@@ -583,24 +612,85 @@ EOF`
 			if err != nil {
 				t.Fatal(err)
 			}
-			var response struct {
-				KVs []struct{ Key, Value []byte } `json:"kvs"`
-			}
-			if err := json.Unmarshal([]byte(raw), &response); err != nil {
-				t.Fatalf("decoding etcd marker response: %v", err)
-			}
-			prefix := []byte("k8s:enc:kms:v1:kms-config:")
-			if len(response.KVs) != 1 || string(response.KVs[0].Key) != "/registry/secrets/default/"+kmsMarker {
-				t.Fatal("expected exactly one marker record in etcd")
-			}
-			value := response.KVs[0].Value
-			if !bytes.HasPrefix(value, prefix) || len(value) <= len(prefix) || bytes.Contains(value, want.Data["marker"]) {
-				t.Fatal("expected the marker to be stored under the KMS v1 provider prefix")
-			}
+			checkKMSCiphertext(t, []byte(raw), want)
 			return
 		}
 	}
 	t.Fatal("no external etcd Machine with an IP address")
+}
+
+func checkKMSCiphertext(t *testing.T, raw []byte, want *corev1.Secret) {
+	t.Helper()
+	var response struct {
+		KVs []struct{ Key, Value []byte } `json:"kvs"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		t.Fatalf("decoding etcd marker response: %v", err)
+	}
+	prefix := []byte("k8s:enc:kms:v1:kms-config:")
+	if len(response.KVs) != 1 || string(response.KVs[0].Key) != "/registry/secrets/default/"+kmsMarker {
+		t.Fatal("expected exactly one marker record in etcd")
+	}
+	value := response.KVs[0].Value
+	if !bytes.HasPrefix(value, prefix) || len(value) <= len(prefix) || bytes.Contains(value, want.Data["marker"]) {
+		t.Fatal("expected the marker to be stored under the KMS v1 provider prefix")
+	}
+}
+
+func checkStackedKMSMember(t *testing.T, ctx context.Context, f *framework.ClusterE2ETest, client kubernetes.Interface, node string, marker *corev1.Secret, count int) {
+	t.Helper()
+	etcdPod, err := client.CoreV1().Pods("kube-system").Get(ctx, "etcd-"+node, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if etcdPod.Spec.NodeName != node || etcdPod.Annotations[corev1.MirrorPodAnnotationKey] == "" {
+		t.Fatalf("expected a local etcd static pod on %s", node)
+	}
+	// Use kubeadm's healthcheck client from the same mount as its configured etcd CA.
+	var ca string
+	for _, c := range etcdPod.Spec.Containers {
+		if c.Name == "etcd" {
+			for _, arg := range append(c.Command, c.Args...) {
+				if path, ok := strings.CutPrefix(arg, "--trusted-ca-file="); ok {
+					ca = path
+				}
+			}
+		}
+	}
+	if !filepath.IsAbs(ca) {
+		t.Fatalf("etcd static pod on %s does not specify a trusted CA file", node)
+	}
+	dir := filepath.Dir(ca)
+	args := []string{"--kubeconfig", f.KubeconfigFilePath(), "-n", "kube-system", "exec", etcdPod.Name, "-c", "etcd", "--",
+		"etcdctl", "--endpoints=https://127.0.0.1:2379", "--command-timeout=10s", "--cacert=" + ca,
+		"--cert=" + filepath.Join(dir, "healthcheck-client.crt"), "--key=" + filepath.Join(dir, "healthcheck-client.key"), "-w", "json"}
+	out, err := f.KubectlClient.ExecuteCommand(ctx, append(args, "member", "list")...)
+	if err != nil {
+		t.Fatalf("reading etcd membership on %s: %v", node, err)
+	}
+	var membership struct {
+		Members []struct {
+			Name      string `json:"name"`
+			IsLearner bool   `json:"isLearner"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &membership); err != nil {
+		t.Fatalf("decoding etcd members on %s: %v", node, err)
+	}
+	if len(membership.Members) != count {
+		t.Fatalf("etcd on %s reports %d members, want %d", node, len(membership.Members), count)
+	}
+	for _, member := range membership.Members {
+		if member.Name == "" || member.IsLearner {
+			t.Fatalf("etcd on %s reports an unstarted member or learner", node)
+		}
+	}
+	out, err = f.KubectlClient.ExecuteCommand(ctx, append(args, "get", "/registry/secrets/default/"+kmsMarker)...)
+	if err != nil {
+		t.Fatalf("reading encrypted marker from local etcd on %s: %v", node, err)
+	}
+	checkKMSCiphertext(t, out.Bytes(), marker)
+	t.Logf("KMS_STACKED_ETCD_VERIFIED node=%s voters=%d encryptedMarker=true", node, count)
 }
 
 func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest, client kubernetes.Interface, stage string) {
