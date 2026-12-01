@@ -168,7 +168,7 @@ func runKMSIRSAUpgrade(t *testing.T, recoverStalled bool) {
 		api.VSphereToConfigFiller(api.WithTemplateForAllMachines(template)))
 	stage = "target-upgrade"
 	t.Log("KMS_UPGRADE_TARGET_STARTED: upgrading to v0.26.5 / Kubernetes 1.36")
-	var recovered map[string]string
+	var recovered map[string]stalledVM
 	if recoverStalled {
 		asset := version.BottleRocketHostContainers.KubeadmBootstrap
 		if wantImage == stockImage {
@@ -181,9 +181,6 @@ func runKMSIRSAUpgrade(t *testing.T, recoverStalled bool) {
 	}
 	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", 2, previous)
 	for _, node := range replacements {
-		if recoverStalled && (recovered[node.Name] == "" || !strings.EqualFold(recovered[node.Name], node.Spec.ProviderID)) {
-			t.Fatalf("replacement %s does not match the stalled VM's provider ID", node.Name)
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		image, err := readKMSJoinImage(ctx, kmsNodeIP(t, node))
 		cancel()
@@ -194,9 +191,12 @@ func runKMSIRSAUpgrade(t *testing.T, recoverStalled bool) {
 			t.Fatalf("node %s bootstrap image %q does not match target bundle %q", node.Name, image, wantImage)
 		}
 		t.Logf("KMS_UPGRADE_JOIN_IMAGE_VERIFIED node=%s uid=%s image=%s", node.Name, node.UID, image)
-		verifyKMSJoinEndpoint(t, client, node, wantImage != stockImage)
+		verifyKMSJoinEndpoint(t, client, node, wantImage != stockImage, recoverStalled)
 	}
 	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36", 2)
+	if recoverStalled {
+		verifyRecoveredVMs(t, fixture, recovered, replacements)
+	}
 	t.Log("KMS_UPGRADE_TARGET_VERIFIED: two replacement 1.36 control planes and the original encrypted marker")
 }
 
@@ -384,7 +384,7 @@ EOF`
 	return image, nil
 }
 
-func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *corev1.Node, candidate bool) {
+func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *corev1.Node, candidate, requireFallback bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -454,6 +454,7 @@ EOF`)
 	// the lock. Check the completion marker and the setting on each replacement.
 	out, err = ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
 candidate=`+strconv.FormatBool(candidate)+`
+require_fallback=`+strconv.FormatBool(requireFallback)+`
 set -euo pipefail
 enabled=$(apiclient get settings.host-containers.kubeadm-bootstrap.enabled)
 [[ $enabled =~ \"enabled\"[[:space:]]*:[[:space:]]*false ]] || { echo 'bootstrap container is still enabled' >&2; exit 1; }
@@ -480,6 +481,7 @@ journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o shor
     event_pid[$label]=$pid
   done
   [[ -n ${event_pid[completed]:-} ]] || { echo 'missing successful control-plane join' >&2; exit 1; }
+  [[ $require_fallback == false || -n ${event_pid[fallback]:-} ]] || { echo 'missing KMS registration fallback on recovered guest' >&2; exit 1; }
   if [[ -n ${event_pid[fallback]:-} ]]; then
     [[ ${event_pid[fallback]} == "${event_pid[restore]:-}" && ${event_pid[fallback]} == "${event_pid[completed]}" ]] || {
       echo 'fallback, restore, and completed join did not come from one bootstrap process' >&2; exit 1;

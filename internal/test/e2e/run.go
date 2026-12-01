@@ -297,8 +297,8 @@ func (e *E2ESession) runTests(regex string) (testCommandResult *testCommandResul
 	command := fmt.Sprintf("GOVERSION=%s gotestsum --junitfile=junit-testing.xml --raw-command --format=standard-verbose --hide-summary=all --ignore-non-json-output-lines -- test2json -t -p e2e ./bin/e2e.test -test.v", goVersion)
 
 	timeout := e2eTimeout
-	if strings.Trim(regex, "^$") == "TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade" {
-		// This test creates a cluster and performs two complete control-plane rollouts before cleanup.
+	if isBottlerocketKMSUpgrade(regex) {
+		// These tests create a cluster and perform multiple control-plane rollouts before cleanup.
 		timeout = 250 * time.Minute
 	}
 	if regex != "" {
