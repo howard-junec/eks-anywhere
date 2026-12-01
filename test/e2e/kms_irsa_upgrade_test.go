@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -138,6 +139,15 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	stockManifest, err := bundles.Read(files.NewReader(), target.BundleManifestUrl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stock, err := cluster.GetVersionsBundle(v1alpha1.Kube136, stockManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stockImage := stock.BottleRocketHostContainers.KubeadmBootstrap.URI
 	wantImage := version.BottleRocketHostContainers.KubeadmBootstrap.URI
 	if wantImage == "" {
 		t.Fatal("target bundle contains no Bottlerocket bootstrap image for Kubernetes 1.36")
@@ -161,7 +171,7 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 			t.Fatalf("node %s bootstrap image %q does not match target bundle %q", node.Name, image, wantImage)
 		}
 		t.Logf("KMS_UPGRADE_JOIN_IMAGE_VERIFIED node=%s uid=%s image=%s", node.Name, node.UID, image)
-		verifyKMSJoinEndpoint(t, client, node)
+		verifyKMSJoinEndpoint(t, client, node, wantImage != stockImage)
 	}
 	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36", 2)
 	t.Log("KMS_UPGRADE_TARGET_VERIFIED: two replacement 1.36 control planes and the original encrypted marker")
@@ -351,7 +361,7 @@ EOF`
 	return image, nil
 }
 
-func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *corev1.Node) {
+func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *corev1.Node, candidate bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -420,36 +430,47 @@ EOF`)
 	// also disable the bootstrap container simply because the first attempt held
 	// the lock. Check the completion marker and the setting on each replacement.
 	out, err = ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
+candidate=`+strconv.FormatBool(candidate)+`
 set -euo pipefail
 enabled=$(apiclient get settings.host-containers.kubeadm-bootstrap.enabled)
 [[ $enabled =~ \"enabled\"[[:space:]]*:[[:space:]]*false ]] || { echo 'bootstrap container is still enabled' >&2; exit 1; }
 
-# Read only journald metadata. Log messages from this unit can contain bootstrap user data.
-declare -A event_time event_pid
-read_event() {
-  local label=$1 pattern=$2 row rc=0
-  row=$(journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager \
-    -g "$pattern" -n 1 -o json --output-fields=_PID) || rc=$?
-  if ((rc > 1)); then echo "failed to query $label" >&2; exit 1; fi
-  if [[ -z $row ]]; then return 0; fi
-  local pid_re='"_PID"[[:space:]]*:[[:space:]]*"([0-9]+)"'
-  local time_re='"__MONOTONIC_TIMESTAMP"[[:space:]]*:[[:space:]]*"([0-9]+)"'
-  [[ $row =~ $pid_re ]] || return 1
-  event_pid[$label]=${BASH_REMATCH[1]}
-  [[ $row =~ $time_re ]] || return 1
-  event_time[$label]=${BASH_REMATCH[1]}
-  printf '%s monotonicUsec=%s pid=%s\n' "$label" "${event_time[$label]}" "${event_pid[$label]}"
-}
-read_event fallback 'Local KMS provider is pending; using the ready discovery API for kubelet registration'
-read_event restore 'Restoring the kubeadm-selected kubelet endpoint|Local API is ready; restoring the kubeadm-selected kubelet endpoint'
-read_event completed 'Control plane join completed|Bottlerocket bootstrap was successful\. Disabled bootstrap container'
-[[ -n ${event_pid[completed]:-} ]] || { echo 'missing successful control-plane join' >&2; exit 1; }
-if [[ -n ${event_pid[fallback]:-} ]]; then
-  [[ ${event_pid[fallback]} == "${event_pid[restore]:-}" && ${event_pid[fallback]} == "${event_pid[completed]}" ]] || {
-    echo 'fallback, restore, and successful join came from different bootstrap attempts' >&2; exit 1;
-  }
-  (( event_time[fallback] < event_time[restore] && event_time[restore] < event_time[completed] ))
-fi
+# Bottlerocket's native short-unix format works without journalctl message filtering.
+# Match messages inside the host. Only fixed labels, timestamps and PIDs leave it.
+journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o short-unix | (
+  declare -A event_time event_pid
+  while read -r timestamp hostname source message; do
+    [[ $timestamp =~ ^([0-9]{10})\.([0-9]{6})$ ]] || continue
+    usec=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
+    [[ $source =~ ^host-containers@kubeadm-bootstrap\[([0-9]+)\]:$ ]] || continue
+    pid=${BASH_REMATCH[1]}
+    case $message in
+      'Local KMS provider is pending; using the ready discovery API for kubelet registration') label=fallback ;;
+      'Restoring the kubeadm-selected kubelet endpoint'|'Local API is ready; restoring the kubeadm-selected kubelet endpoint') label=restore ;;
+      'Control plane join completed') label=completed ;;
+      'Bottlerocket bootstrap was successful. Disabled bootstrap container')
+        [[ $candidate == false ]] || continue
+        label=completed ;;
+      *) continue ;;
+    esac
+    event_time[$label]=$usec
+    event_pid[$label]=$pid
+  done
+  [[ -n ${event_pid[completed]:-} ]] || { echo 'missing successful control-plane join' >&2; exit 1; }
+  if [[ -n ${event_pid[fallback]:-} ]]; then
+    [[ ${event_pid[fallback]} == "${event_pid[restore]:-}" && ${event_pid[fallback]} == "${event_pid[completed]}" ]] || {
+      echo 'fallback, restore, and completed join did not come from one bootstrap process' >&2; exit 1;
+    }
+    (( event_time[fallback] < event_time[restore] && event_time[restore] < event_time[completed] )) || {
+      echo 'unexpected fallback, restore, and completed join order' >&2; exit 1;
+    }
+  fi
+  for label in fallback restore completed; do
+    if [[ -n ${event_pid[$label]:-} ]]; then
+      printf '%s epochUsec=%s pid=%s\n' "$label" "${event_time[$label]}" "${event_pid[$label]}"
+    fi
+  done
+)
 EOF`)
 	if err != nil {
 		t.Fatalf("verifying completed bootstrap on %s: %v", node.Name, err)
