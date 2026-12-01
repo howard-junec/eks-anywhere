@@ -177,7 +177,7 @@ func runBottlerocketKMSIRSAUpgrade(t *testing.T, stacked bool) {
 	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", controlPlanes, previous)
 	for _, node := range replacements {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		image, err := readKMSJoinImage(ctx, kmsNodeIP(t, node))
+		image, err := readKMSJoinImage(ctx, kmsNodeIP(t, node), framework.SSHKeyPath)
 		cancel()
 		if err != nil {
 			t.Fatalf("reading bootstrap image on node %s: %v", node.Name, err)
@@ -186,7 +186,7 @@ func runBottlerocketKMSIRSAUpgrade(t *testing.T, stacked bool) {
 			t.Fatalf("node %s bootstrap image %q does not match target bundle %q", node.Name, image, wantImage)
 		}
 		t.Logf("KMS_UPGRADE_JOIN_IMAGE_VERIFIED node=%s uid=%s image=%s", node.Name, node.UID, image)
-		verifyKMSJoinEndpoint(t, client, node, wantImage != stockImage)
+		verifyKMSJoinEndpoint(t, client, node, wantImage != stockImage, framework.SSHKeyPath)
 	}
 	checkKMSMarker(t, fixture, client, marker, target.Version, "1.36", controlPlanes, stacked)
 	t.Logf("KMS_UPGRADE_TARGET_VERIFIED: %d replacement 1.36 control planes and the original encrypted marker", controlPlanes)
@@ -355,13 +355,13 @@ func kmsNodeIP(t *testing.T, node *corev1.Node) string {
 	return ""
 }
 
-func readKMSJoinImage(ctx context.Context, address string) (string, error) {
+func readKMSJoinImage(ctx context.Context, address, keyPath string) (string, error) {
 	// The other host-container settings may contain bootstrap user data. Request only the image source.
 	const command = `sudo sheltie <<'EOF'
 exec apiclient get settings.host-containers.kubeadm-bootstrap.source
 EOF`
 	ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
-	out, err := ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, command)
+	out, err := ssh.RunCommand(ctx, keyPath, "ec2-user", address, command)
 	if err != nil {
 		return "", err
 	}
@@ -376,7 +376,7 @@ EOF`
 	return image, nil
 }
 
-func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *corev1.Node, candidate bool) {
+func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *corev1.Node, candidate bool, keyPath string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -394,7 +394,7 @@ func verifyKMSJoinEndpoint(t *testing.T, client kubernetes.Interface, node *core
 	want := "https://" + endpoint.String()
 	ssh := executables.NewLocalExecutablesBuilder().BuildSSHExecutable()
 	address := kmsNodeIP(t, node)
-	out, err := ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
+	out, err := ssh.RunCommand(ctx, keyPath, "ec2-user", address, `sudo sheltie <<'EOF'
 set -euo pipefail
 want='`+want+`'
 # Read only the server field from these single-cluster kubeconfigs.
@@ -444,7 +444,7 @@ EOF`)
 	// The kubelet can register even when the final kubeadm join fails. A retry can
 	// also disable the bootstrap container simply because the first attempt held
 	// the lock. Check the completion marker and the setting on each replacement.
-	out, err = ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
+	out, err = ssh.RunCommand(ctx, keyPath, "ec2-user", address, `sudo sheltie <<'EOF'
 candidate=`+strconv.FormatBool(candidate)+`
 set -euo pipefail
 enabled=$(apiclient get settings.host-containers.kubeadm-bootstrap.enabled)
@@ -639,6 +639,17 @@ func checkKMSCiphertext(t *testing.T, raw []byte, want *corev1.Secret) {
 
 func checkStackedKMSMember(t *testing.T, ctx context.Context, f *framework.ClusterE2ETest, client kubernetes.Interface, node string, marker *corev1.Secret, count int) {
 	t.Helper()
+	args := verifyStackedVoters(t, ctx, f, client, node, count)
+	out, err := f.KubectlClient.ExecuteCommand(ctx, append(args, "get", "/registry/secrets/default/"+kmsMarker)...)
+	if err != nil {
+		t.Fatalf("reading encrypted marker from local etcd on %s: %v", node, err)
+	}
+	checkKMSCiphertext(t, out.Bytes(), marker)
+	t.Logf("KMS_STACKED_ETCD_VERIFIED node=%s voters=%d encryptedMarker=true", node, count)
+}
+
+func verifyStackedVoters(t *testing.T, ctx context.Context, f *framework.ClusterE2ETest, client kubernetes.Interface, node string, count int) []string {
+	t.Helper()
 	etcdPod, err := client.CoreV1().Pods("kube-system").Get(ctx, "etcd-"+node, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -685,12 +696,7 @@ func checkStackedKMSMember(t *testing.T, ctx context.Context, f *framework.Clust
 			t.Fatalf("etcd on %s reports an unstarted member or learner", node)
 		}
 	}
-	out, err = f.KubectlClient.ExecuteCommand(ctx, append(args, "get", "/registry/secrets/default/"+kmsMarker)...)
-	if err != nil {
-		t.Fatalf("reading encrypted marker from local etcd on %s: %v", node, err)
-	}
-	checkKMSCiphertext(t, out.Bytes(), marker)
-	t.Logf("KMS_STACKED_ETCD_VERIFIED node=%s voters=%d encryptedMarker=true", node, count)
+	return args
 }
 
 func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest, client kubernetes.Interface, stage string) {
@@ -743,7 +749,7 @@ func logKMSUpgradeHealth(t *testing.T, f *framework.ClusterE2ETest, client kuber
 				t.Logf("rollout Machine %s %s: %s %v", m.Name, path, strings.TrimSpace(out.String()), err)
 			}
 			sshCtx, stop := context.WithTimeout(ctx, 8*time.Second)
-			image, err := readKMSJoinImage(sshCtx, addr.Address)
+			image, err := readKMSJoinImage(sshCtx, addr.Address, framework.SSHKeyPath)
 			if err != nil {
 				t.Logf("rollout Machine %s bootstrap image unavailable: %v", m.Name, err)
 			} else {
