@@ -45,6 +45,14 @@ const (
 )
 
 func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *testing.T) {
+	runKMSIRSAUpgrade(t, false)
+}
+
+func TestVSphereKubernetes135To136BottlerocketKMSIRSAStalledJoinRecovery(t *testing.T) {
+	runKMSIRSAUpgrade(t, true)
+}
+
+func runKMSIRSAUpgrade(t *testing.T, recoverStalled bool) {
 	source := kmsTestRelease(t, "v0.26.1", 124)
 	target := kmsTestRelease(t, "v0.26.5", 132)
 	if os.Getenv("T_KMS_SOCKET") != kmsSocket || os.Getenv("T_KMS_KEY_REGION") == "" {
@@ -128,7 +136,9 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 		if _, err := os.Stat(override); err != nil {
 			t.Fatal(err)
 		}
-		opts = append(opts, framework.WithBundlesOverride(override))
+		if !recoverStalled {
+			opts = append(opts, framework.WithBundlesOverride(override))
+		}
 		targetManifest = override
 	}
 	manifest, err := bundles.Read(files.NewReader(), targetManifest)
@@ -158,9 +168,22 @@ func TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade(t *te
 		api.VSphereToConfigFiller(api.WithTemplateForAllMachines(template)))
 	stage = "target-upgrade"
 	t.Log("KMS_UPGRADE_TARGET_STARTED: upgrading to v0.26.5 / Kubernetes 1.36")
-	fixture.UpgradeCluster(append(opts, limitKMSCommand("65m"))...)
+	var recovered map[string]string
+	if recoverStalled {
+		asset := version.BottleRocketHostContainers.KubeadmBootstrap
+		if wantImage == stockImage {
+			t.Fatal("recovery requires separate published and candidate images")
+		}
+		wantImage = asset.URI + "@" + asset.ImageDigest
+		recovered = runKMSRecoveryUpgrade(t, fixture, client, stockImage, wantImage, opts)
+	} else {
+		fixture.UpgradeCluster(append(opts, limitKMSCommand("65m"))...)
+	}
 	replacements := waitForKMSNodes(t, client, "1.36", "1.68.1", 2, previous)
 	for _, node := range replacements {
+		if recoverStalled && (recovered[node.Name] == "" || !strings.EqualFold(recovered[node.Name], node.Spec.ProviderID)) {
+			t.Fatalf("replacement %s does not match the stalled VM's provider ID", node.Name)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		image, err := readKMSJoinImage(ctx, kmsNodeIP(t, node))
 		cancel()
