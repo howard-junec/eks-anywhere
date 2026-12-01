@@ -4,7 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
-	"regexp"
+	"strings"
 
 	"github.com/go-logr/logr"
 
@@ -14,9 +14,17 @@ import (
 
 const sshPrivateKeyVar = "T_SSH_PRIVATE_KEY"
 
+func isBottlerocketKMSUpgrade(testRegex string) bool {
+	switch strings.Trim(testRegex, "^$") {
+	case "TestVSphereKubernetes135To136BottlerocketKMSIRSAEtcdEncryptionUpgrade",
+		"TestVSphereKubernetes135To136BottlerocketKMSIRSAStackedEtcdUpgrade":
+		return true
+	}
+	return false
+}
+
 func (e *E2ESession) setupEtcdEncryption(testRegex string) error {
-	re := regexp.MustCompile(`^.*EtcdEncryption.*$`)
-	if !re.MatchString(testRegex) {
+	if !strings.Contains(testRegex, "EtcdEncryption") && !isBottlerocketKMSUpgrade(testRegex) {
 		return nil
 	}
 
