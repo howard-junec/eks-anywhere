@@ -416,35 +416,45 @@ EOF`)
 	}
 	t.Logf("KMS_UPGRADE_JOIN_ENDPOINT_VERIFIED node=%s uid=%s hostSetting=verified activeKubeletConfig=verified originalBootstrapConfig=%s", node.Name, node.UID, bootstrap)
 
-	// Restoration may also run after a failed start. Keep the success marker
-	// and process IDs so completed attempts can be distinguished from retries. Other
-	// bootstrap journal entries can contain user data and must stay on the node.
+	// The kubelet can register even when the final kubeadm join fails. A retry can
+	// also disable the bootstrap container simply because the first attempt held
+	// the lock. Check the completion marker and the setting on each replacement.
 	out, err = ssh.RunCommand(ctx, framework.SSHKeyPath, "ec2-user", address, `sudo sheltie <<'EOF'
 set -euo pipefail
-journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager -o short-unix | {
-  declare -A seen=()
-  while read -r timestamp hostname source message; do
-    [[ $timestamp =~ ^[0-9]+\.[0-9]+$ && $source =~ ^host-containers@kubeadm-bootstrap\[([0-9]+)\]:$ ]] || continue
-    pid=${BASH_REMATCH[1]}
-    case $message in
-      'Local KMS provider is pending; using the ready discovery API for kubelet registration') label=fallback ;;
-      'Restoring the kubeadm-selected kubelet endpoint'|'Local API is ready; restoring the kubeadm-selected kubelet endpoint') label=restoreAttempt ;;
-      'Bottlerocket bootstrap was successful. Disabled bootstrap container') label=success ;;
-      *) continue ;;
-    esac
-    printf '%s unixTime=%s pid=%s\n' "$label" "$timestamp" "$pid"
-    seen[$label]=1
-  done
-  for label in fallback restoreAttempt success; do
-    if [[ -z ${seen[$label]:-} ]]; then printf '%s=unobserved\n' "$label"; fi
-  done
+enabled=$(apiclient get settings.host-containers.kubeadm-bootstrap.enabled)
+[[ $enabled =~ \"enabled\"[[:space:]]*:[[:space:]]*false ]] || { echo 'bootstrap container is still enabled' >&2; exit 1; }
+
+# Read only journald metadata. Log messages from this unit can contain bootstrap user data.
+declare -A event_time event_pid
+read_event() {
+  local label=$1 pattern=$2 row rc=0
+  row=$(journalctl -b -u host-containers@kubeadm-bootstrap.service -q --no-pager \
+    -g "$pattern" -n 1 -o json --output-fields=_PID) || rc=$?
+  if ((rc > 1)); then echo "failed to query $label" >&2; exit 1; fi
+  if [[ -z $row ]]; then return 0; fi
+  local pid_re='"_PID"[[:space:]]*:[[:space:]]*"([0-9]+)"'
+  local time_re='"__MONOTONIC_TIMESTAMP"[[:space:]]*:[[:space:]]*"([0-9]+)"'
+  [[ $row =~ $pid_re ]] || return 1
+  event_pid[$label]=${BASH_REMATCH[1]}
+  [[ $row =~ $time_re ]] || return 1
+  event_time[$label]=${BASH_REMATCH[1]}
+  printf '%s monotonicUsec=%s pid=%s\n' "$label" "${event_time[$label]}" "${event_pid[$label]}"
 }
+read_event fallback 'Local KMS provider is pending; using the ready discovery API for kubelet registration'
+read_event restore 'Restoring the kubeadm-selected kubelet endpoint|Local API is ready; restoring the kubeadm-selected kubelet endpoint'
+read_event completed 'Control plane join completed|Bottlerocket bootstrap was successful\. Disabled bootstrap container'
+[[ -n ${event_pid[completed]:-} ]] || { echo 'missing successful control-plane join' >&2; exit 1; }
+if [[ -n ${event_pid[fallback]:-} ]]; then
+  [[ ${event_pid[fallback]} == "${event_pid[restore]:-}" && ${event_pid[fallback]} == "${event_pid[completed]}" ]] || {
+    echo 'fallback, restore, and successful join came from different bootstrap attempts' >&2; exit 1;
+  }
+  (( event_time[fallback] < event_time[restore] && event_time[restore] < event_time[completed] ))
+fi
 EOF`)
 	if err != nil {
-		t.Logf("KMS_UPGRADE_JOIN_JOURNAL node=%s unavailable", node.Name)
-	} else {
-		t.Logf("KMS_UPGRADE_JOIN_JOURNAL node=%s\n%s", node.Name, strings.TrimSpace(out))
+		t.Fatalf("verifying completed bootstrap on %s: %v", node.Name, err)
 	}
+	t.Logf("KMS_UPGRADE_JOIN_COMPLETED node=%s uid=%s bootstrapEnabled=false\n%s", node.Name, node.UID, strings.TrimSpace(out))
 	pods, err := ns.List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + node.Name, LabelSelector: "app=" + kmsProvider})
 	if err != nil {
 		t.Logf("KMS_UPGRADE_JOIN_PROVIDER node=%s startedAt=unavailable", node.Name)
