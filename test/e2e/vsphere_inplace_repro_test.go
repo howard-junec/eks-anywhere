@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -17,6 +18,18 @@ import (
 
 func TestVSphereKubernetes134To135StockInPlaceUpgradeLoop_3CP_1Worker(t *testing.T) {
 	t.Setenv(features.VSphereInPlaceEnvVar, "true")
+	// Use the same packaged CLI for the framework and the independently observed upgrade.
+	binary, err := framework.DefaultLocalEKSABinaryPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if plugin, err := exec.LookPath("eksctl-anywhere"); err != nil || plugin != binary {
+		t.Fatalf("expected the test CLI at %s, resolved %q (err=%v)", binary, plugin, err)
+	}
+	if out, err := exec.Command("eksctl", "anywhere", "version").CombinedOutput(); err != nil {
+		t.Fatalf("could not run the packaged CLI through eksctl: %v\n%s", err, out)
+	}
 	provider := framework.NewVSphere(t, framework.WithUbuntu2204134())
 	test := framework.NewClusterE2ETest(t, provider).WithClusterConfig(
 		api.ClusterToConfigFiller(api.WithControlPlaneCount(3), api.WithWorkerNodeCount(1),
