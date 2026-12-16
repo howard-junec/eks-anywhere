@@ -73,3 +73,19 @@ func (e *E2ESession) generatedArtifactsBucketPath() string {
 func (e *E2ESession) generatedArtifactsPath() string {
 	return filepath.Join(e.jobId, "generated-artifacts")
 }
+
+// Collect the fixed, sanitized JUnit file only. Treat a missing report as an infrastructure error.
+func (e *E2ESession) collectSmokeJUnit(reportFolder string) error {
+	const junitFile = "junit-testing.xml"
+	key := filepath.Join(e.generatedArtifactsPath(), smokeTestName, junitFile)
+	copy := fmt.Sprintf("aws s3 cp --only-show-errors /home/e2e/junit-testing.xml s3://%s/%s", e.storageBucket, key)
+	if err := ssm.Run(e.session, logr.Discard(), e.instanceId, copy, ssmTimeout); err != nil {
+		return fmt.Errorf("uploading sanitized smoke JUnit failed: %w", err)
+	}
+	if reportFolder != "" {
+		if err := s3.DownloadToDisk(e.session, key, e.storageBucket, filepath.Join(reportFolder, "junit-testing-"+smokeTestName+".xml")); err != nil {
+			return fmt.Errorf("downloading sanitized smoke JUnit failed: %w", err)
+		}
+	}
+	return nil
+}

@@ -139,12 +139,32 @@ func (e *E2ESession) runSmokeTest() (result *testCommandResult, err error) {
 set +x
 umask 077
 dir=` + dir + `
-trap 'rm -rf -- "$dir"' EXIT
+finish() {
+ result=$?
+ trap - EXIT
+ set +e
+vendor=unknown
+case "${SGX_TEST_VENDOR:-}" in dell|hp|supermicro) vendor="$SGX_TEST_VENDOR";; esac
+stage=setup
+if [ -f "$dir/stage" ]; then read -r stage < "$dir/stage" || true; fi
+case "$stage" in reserved|input-ready|cli-verified|bundle-verified|create-started|create-registry-tls|create-image-fetch|create-preflight|create-provisioning-timeout|create-unclassified|created|bootstrap-verified|node-ready|helm-verified|passed) ;; *) stage=setup;; esac
+if [ "$result" -eq 0 ] && [ "$stage" = passed ]; then
+ failure=0; detail=''
+else
+ failure=1; result=1; detail="<failure message=\"stage $stage\"/>"
+fi
+printf '<testsuites tests="1" failures="%s" skipped="0"><testsuite name="physical" tests="1" failures="%s" skipped="0"><testcase classname="tinkerbell.%s" name="` + smokeTestName + `">%s</testcase></testsuite></testsuites>\n' "$failure" "$failure" "$vendor" "$detail" > /home/e2e/junit-testing.xml
+rm -rf -- "$dir"
+ exit "$result"
+}
+trap finish EXIT
+printf '%s\n' reserved > "$dir/stage"
 aws s3 cp --only-show-errors '` + resource + `' "$dir/input.cms"
 openssl cms -decrypt -binary -inform DER -recip "$dir/cert" -inkey "$dir/key" -in "$dir/input.cms" -out "$dir/input.tar"
 tar -xf "$dir/input.tar" -C "$dir"
 rm -f "$dir/key" "$dir/cert" "$dir/input.cms" "$dir/input.tar"
 . "$dir/environment"
+printf '%s\n' input-ready > "$dir/stage"
 rm -f "$dir/environment"
 mkdir -m 700 "$dir/work"
 cd "$dir/work"
@@ -154,22 +174,12 @@ export DOCKER_CONFIG="$dir/docker-config"
 mkdir -m 700 "$DOCKER_CONFIG"
 chmod 0755 /home/e2e/bin/eksctl-anywhere /home/e2e/bin/e2e.test
 printf '%s  %s\n' "$SGX_EXPECTED_CLI_SHA256" /home/e2e/bin/eksctl-anywhere | sha256sum -c - >/dev/null
+printf '%s\n' cli-verified > "$dir/stage"
 if [ -z "${T_TINKERBELL_BOOTSTRAP_IP:-}" ]; then T_TINKERBELL_BOOTSTRAP_IP=$(sed -n 's/^T_TINKERBELL_BOOTSTRAP_IP=//p' /etc/environment | tail -n1); export T_TINKERBELL_BOOTSTRAP_IP;fi
 test -n "$T_TINKERBELL_BOOTSTRAP_IP"
 test "$(./bin/e2e.test -test.list '^` + smokeTestName + `$')" = '` + smokeTestName + `'
 result=0
 ./bin/e2e.test -test.run '^` + smokeTestName + `$' -test.timeout 150m > /dev/null 2>&1 || result=$?
-vendor=unknown
-case "$SGX_TEST_VENDOR" in dell|hp|supermicro) vendor="$SGX_TEST_VENDOR";; esac
-stage=setup
-if [ -f "$dir/stage" ]; then read -r stage < "$dir/stage" || true; fi
-case "$stage" in created|bootstrap-verified|node-ready|helm-verified|passed) ;; *) stage=setup;; esac
-if [ "$result" -eq 0 ] && [ "$stage" = passed ]; then
- failure=0; detail=''
-else
- failure=1; result=1; detail="<failure message=\"last completed stage $stage\"/>"
-fi
-printf '<testsuites tests="1" failures="%s" skipped="0"><testsuite name="physical" tests="1" failures="%s" skipped="0"><testcase classname="tinkerbell.%s" name="` + smokeTestName + `">%s</testcase></testsuite></testsuites>\n' "$failure" "$failure" "$vendor" "$detail" > /home/e2e/junit-testing.xml
 exit "$result"`
 	return ssm.RunCommand(e.session, logr.Discard(), e.instanceId, script, e2eTimeout+e2eSSMTimeoutPadding)
 }

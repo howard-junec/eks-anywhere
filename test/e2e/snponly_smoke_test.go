@@ -76,6 +76,7 @@ func TestTinkerbellKubernetes137UbuntuSnponlyRegistryMirror(t *testing.T) {
 	if err = os.WriteFile(bundlePath, data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	writeSmokeStage(t, "bundle-verified")
 	expectedConfig := os.Getenv("EXPECTED_TINKERBELL_CONFIG_DIGEST")
 	if !strings.HasPrefix(expectedConfig, "sha256:") || len(expectedConfig) != 71 {
 		t.Fatal("candidate Docker config digest is required")
@@ -196,6 +197,7 @@ func TestTinkerbellKubernetes137UbuntuSnponlyRegistryMirror(t *testing.T) {
 			writeSmokeStage(t, "passed")
 		}
 	}()
+	writeSmokeStage(t, "create-started")
 	c.CreateCluster(framework.WithControlPlaneWaitTimeout("20m"))
 	writeSmokeStage(t, "created")
 	select {

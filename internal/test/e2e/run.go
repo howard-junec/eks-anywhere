@@ -358,12 +358,15 @@ func (c instanceRunConf) runPostTestsProcessing(e *E2ESession, testCommandResult
 	tests := strings.Split(regex, "|")
 
 	for _, testName := range tests {
+		if testName == smokeTestName {
+			return e.collectSmokeJUnit(c.TestReportFolder)
+		}
 		e.uploadJUnitReportFromInstance(testName)
 		if c.TestReportFolder != "" {
 			e.downloadJUnitReportToLocalDisk(testName, c.TestReportFolder)
 		}
 
-		if !testCommandResult.Successful() && testName != smokeTestName {
+		if !testCommandResult.Successful() {
 			// For Tinkerbell tests we run multiple tests on the same instance.
 			// Hence upload fails for passed tests within the instance.
 			// TODO (pokearu): Find a way to only upload for failed tests within the instance.

@@ -1090,6 +1090,15 @@ func (e *ClusterE2ETest) runCommand(name string, args ...string) (string, error)
 // failCommand fails the test for a command that returned err, using the last "Error:" line of its output.
 // It returns without failing if the error was expected (e.ExpectFailure).
 func (e *ClusterE2ETest) failCommand(name string, args []string, output string, err error) {
+	if os.Getenv("EKSA_SGX_SMOKE") == "1" && len(args) > 1 && args[0] == "create" && args[1] == "cluster" {
+		category := physicalSmokeCreateCategory(output)
+		if err := os.WriteFile(os.Getenv("SGX_TEST_STAGE"), []byte(category+"\n"), 0600); err != nil {
+			e.T.Fatal("unable to record the failed create stage")
+			return
+		}
+		e.T.Fatal(category)
+		return
+	}
 	e.T.Log("Command failed, scanning output for error")
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	var errorMessage string
