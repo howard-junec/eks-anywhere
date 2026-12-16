@@ -34,6 +34,7 @@ const (
 )
 
 type E2ESession struct {
+	smokeCandidateImage *mirroredSmokeCandidateImage
 	session             *session.Session
 	instanceProfileName string
 	storageBucket       string

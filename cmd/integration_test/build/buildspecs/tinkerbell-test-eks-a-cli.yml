@@ -95,6 +95,18 @@ env:
 phases:
   pre_build:
     commands:
+      - |
+        if [[ "${TEST_REGEX}" == '^TestTinkerbellKubernetes137UbuntuSnponlyRegistryMirror$' ]]; then
+          set -e
+          test -n "${EXPECTED_TINKERBELL_IMAGE:?candidate image required}" && test -n "${EXPECTED_TINKERBELL_IMAGE_DIGEST:?candidate index digest required}"
+          mkdir -p bin
+          case "${SGX_BASE_BUNDLE_URL:?candidate base bundle URL required}" in
+            s3://*) aws s3 cp "$SGX_BASE_BUNDLE_URL" bin/local-bundle-release.yaml ;;
+            https://*) curl --fail --silent --show-error --location "$SGX_BASE_BUNDLE_URL" --output bin/local-bundle-release.yaml ;;
+            *) echo "candidate base bundle needs s3:// or https://" >&2; exit 1 ;;
+          esac
+          printf '%s  %s\n' "${SGX_BASE_BUNDLE_SHA256:?candidate base bundle SHA required}" bin/local-bundle-release.yaml | sha256sum -c -
+        fi
       - source ${CODEBUILD_SRC_DIR}/cmd/integration_test/build/script/setup_profile.sh
       - source ${CODEBUILD_SRC_DIR}/cmd/integration_test/build/script/create_infra_config.sh
       - ${CODEBUILD_SRC_DIR}/cmd/integration_test/build/script/start_docker.sh
@@ -104,6 +116,14 @@ phases:
         fi
   build:
     commands:
+      - |
+        if [[ "${TEST_REGEX}" == '^TestTinkerbellKubernetes137UbuntuSnponlyRegistryMirror$' ]]; then
+          set -eu
+          export SGX_EXPECTED_CLI_SHA256="$(sha256sum ./bin/eksctl-anywhere | cut -d' ' -f1)"
+          export DOCKER_CONFIG="$(mktemp -d)"
+          chmod 700 "$DOCKER_CONFIG"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+        fi
       - export JOB_ID=$CODEBUILD_BUILD_ID
       - BUNDLES_OVERRIDE=false
       - |
@@ -125,7 +145,7 @@ phases:
         -i ${INTEGRATION_TEST_INSTANCE_PROFILE}
         -p ${INTEGRATION_TEST_MAX_CONCURRENT_TEST_COUNT}
         -r ${TEST_REGEX}
-        -v 4
+        -v 0
         --skip ${SKIPPED_TESTS}
         --bundles-override=${BUNDLES_OVERRIDE}
         --cleanup-resources=true

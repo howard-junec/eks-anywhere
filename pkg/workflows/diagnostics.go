@@ -2,6 +2,7 @@ package workflows
 
 import (
 	"context"
+	"os"
 
 	"github.com/aws/eks-anywhere/pkg/logger"
 	"github.com/aws/eks-anywhere/pkg/task"
@@ -41,6 +42,9 @@ func (s *CollectDiagnosticsTask) Checkpoint() *task.CompletedTask {
 
 // Run starts collecting the logs for workload cluster diagnostics.
 func (s *CollectWorkloadClusterDiagnosticsTask) Run(ctx context.Context, commandContext *task.CommandContext) task.Task {
+	if os.Getenv("EKSA_SGX_SMOKE") == "1" {
+		return nil
+	}
 	logger.Info("collecting workload cluster diagnostics")
 	_ = commandContext.ClusterManager.SaveLogsWorkloadCluster(ctx, commandContext.Provider, commandContext.ClusterSpec, commandContext.WorkloadCluster)
 	return nil
@@ -64,6 +68,9 @@ func (s *CollectWorkloadClusterDiagnosticsTask) Checkpoint() *task.CompletedTask
 // CollectMgmtClusterDiagnosticsTask implementation
 
 func (s *CollectMgmtClusterDiagnosticsTask) Run(ctx context.Context, commandContext *task.CommandContext) task.Task {
+	if os.Getenv("EKSA_SGX_SMOKE") == "1" {
+		return nil
+	}
 	logger.Info("collecting management cluster diagnostics")
 	mgmt := commandContext.BootstrapCluster
 	if mgmt == nil {

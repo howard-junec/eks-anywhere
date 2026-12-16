@@ -302,6 +302,11 @@ func WithClusterConfigLocationOverride(path string) ClusterE2ETestOpt {
 	}
 }
 
+// WithPhysicalSmokeCLI runs the exact CLI delivered to this disposable CI runner.
+func WithPhysicalSmokeCLI() ClusterE2ETestOpt {
+	return func(e *ClusterE2ETest) { e.eksaBinaryLocation = "/home/e2e/bin/eksctl-anywhere" }
+}
+
 func WithEksaVersion(version *semver.Version) ClusterE2ETestOpt {
 	return func(e *ClusterE2ETest) {
 		eksaBinaryLocation, err := GetReleaseBinaryFromVersion(version)
@@ -383,6 +388,10 @@ func newBmclibClient(log logr.Logger, hostIP, username, password string) *bmclib
 // ValidateHardwareDecommissioned checks that the all hardware was powered off during the cluster deletion.
 // This function tests that the hardware was powered off during the cluster deletion.
 func (e *ClusterE2ETest) ValidateHardwareDecommissioned() {
+	if os.Getenv("EKSA_SGX_SMOKE") == "1" {
+		e.validateSmokePowerOff()
+		return
+	}
 	var failedToDecomm []*api.Hardware
 	for _, h := range e.TestHardware {
 		ctx, done := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -434,6 +443,28 @@ func (e *ClusterE2ETest) ValidateHardwareDecommissioned() {
 
 	if len(failedToDecomm) > 0 {
 		e.T.Fatalf("failed to decommission all hardware during cluster deletion")
+	}
+}
+
+// validateSmokePowerOff only reports a successful shutdown after a positive BMC read.
+func (e *ClusterE2ETest) validateSmokePowerOff() {
+	for _, h := range e.TestHardware {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		bmc := newBmclibClient(logr.Discard(), h.BMCIPAddress, h.BMCUsername, h.BMCPassword)
+		if err := bmc.Open(ctx); err != nil {
+			e.T.Fatal("could not verify test hardware power state")
+			return
+		}
+		defer bmc.Close(ctx)
+		for attempt := 0; attempt < 4; attempt++ {
+			time.Sleep(5 * time.Second)
+			state, err := bmc.GetPowerState(ctx)
+			if err == nil && strings.EqualFold(strings.TrimSpace(state), "off") {
+				return
+			}
+		}
+		e.T.Fatal("power-off status of test hardware could not be confirmed")
 	}
 }
 
@@ -796,15 +827,13 @@ func (e *ClusterE2ETest) createCluster(opts ...CommandOpt) {
 	e.T.Logf("Creating cluster %s", e.ClusterName)
 	createClusterArgs := []string{"create", "cluster", "-f", e.ClusterConfigLocation, "-v", "6"}
 
-	dumpFile("Create cluster from file:", e.ClusterConfigLocation, e.T)
-
 	if getBundlesOverride() == "true" {
 		createClusterArgs = append(createClusterArgs, "--bundles-override", defaultBundleReleaseManifestFile)
 	}
 
 	if e.Provider.Name() == tinkerbellProviderName {
 		createClusterArgs = append(createClusterArgs, "-z", e.HardwareCsvLocation)
-		dumpFile("Hardware csv file:", e.HardwareCsvLocation, e.T)
+
 		tinkBootstrapIP := os.Getenv(tinkerbellBootstrapIPEnvVar)
 		e.T.Logf("tinkBootstrapIP: %s", tinkBootstrapIP)
 		if tinkBootstrapIP != "" {

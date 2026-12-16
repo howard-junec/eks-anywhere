@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 
 	"github.com/go-logr/logr"
 
@@ -38,6 +39,16 @@ func (e *E2ESession) setupTinkerbellEnv(testRegex string) error {
 		return nil
 	}
 
+	if testRegex == smokeTestName {
+		image, err := prepareSmokeCandidateImage(e.jobId)
+		if err != nil {
+			return fmt.Errorf("preparing smoke-test image: %w", err)
+		}
+		e.smokeCandidateImage = image
+		e.testEnvVars["EXPECTED_TINKERBELL_CONFIG_DIGEST"] = image.configDigest
+		e.testEnvVars["EXPECTED_TINKERBELL_BUNDLE_IMAGE"] = image.bundleImage
+		e.testEnvVars["EXPECTED_TINKERBELL_RUNTIME_DIGESTS"] = strings.Join(image.runtimeDigests, ",")
+	}
 	requiredEnvVars := e2etests.RequiredTinkerbellEnvVars()
 	for _, eVar := range requiredEnvVars {
 		if val, ok := os.LookupEnv(eVar); ok {
@@ -45,6 +56,17 @@ func (e *E2ESession) setupTinkerbellEnv(testRegex string) error {
 		}
 	}
 
+	if testRegex == smokeTestName {
+		iface := os.Getenv(tinkerbellBootstrapInterfaceEnvVar)
+		if iface == "" {
+			return fmt.Errorf("Tinkerbell bootstrap interface is required")
+		}
+		e.testEnvVars[tinkerbellCIEnvironmentEnvVar] = "true"
+		e.testEnvVars["EKSA_SGX_SMOKE"] = "1"
+		e.testEnvVars["SGX_BASE_BUNDLE_SHA256"] = os.Getenv("SGX_BASE_BUNDLE_SHA256")
+		e.testEnvVars["SGX_EXPECTED_CLI_SHA256"] = os.Getenv("SGX_EXPECTED_CLI_SHA256")
+		return e.setTinkerbellBootstrapIPInInstance(iface)
+	}
 	inventoryFileName := fmt.Sprintf("%s.csv", getTestRunnerName(e.logger, e.jobId))
 	inventoryFilePath := fmt.Sprintf("bin/%s", inventoryFileName)
 

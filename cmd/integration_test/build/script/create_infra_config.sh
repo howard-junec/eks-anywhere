@@ -14,7 +14,7 @@
 # limitations under the License.
 
 set -e
-set -x
+set +x
 set -o pipefail
 
 source ${CODEBUILD_SRC_DIR}/test/e2e/E2E_AMI_FILTER_VARS

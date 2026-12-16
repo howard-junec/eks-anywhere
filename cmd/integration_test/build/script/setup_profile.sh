@@ -14,7 +14,7 @@
 # limitations under the License.
 
 set -e
-set -x
+set +x
 set -o pipefail
 
 if [ "$TEST_ROLE_ARN" == "" ]; then

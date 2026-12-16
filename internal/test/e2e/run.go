@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"regexp"
@@ -70,6 +71,18 @@ func RunTestsInParallel(conf ParallelRunConf) error {
 
 	conf.Logger.Info("Running tests", "selected", testsList, "skipped", skippedTests)
 
+	if conf.Regex == "^"+smokeTestName+"$" && (len(testsList) != 1 || testsList[0] != smokeTestName) {
+		return fmt.Errorf("explicit smoke selection must resolve to exactly one test")
+	}
+	if conf.Regex != "^"+smokeTestName+"$" {
+		var filtered []string
+		for _, name := range testsList {
+			if name != smokeTestName {
+				filtered = append(filtered, name)
+			}
+		}
+		testsList = filtered
+	}
 	if conf.TestReportFolder != "" {
 		if err = os.MkdirAll(conf.TestReportFolder, os.ModePerm); err != nil {
 			return err
@@ -93,7 +106,10 @@ func RunTestsInParallel(conf ParallelRunConf) error {
 			return fmt.Errorf("failed to get non-airgapped hardware inventory for Tinkerbell Tests: %v", err)
 		}
 		nonAirgappedInvCatalogue := newHardwareCatalogue(nonAirgappedHardwareInv)
-		airgappedHardwareInv, err := getAirgappedHardwarePool(conf.StorageBucket)
+		var airgappedHardwareInv []*api.Hardware
+		if len(testsList) != 1 || testsList[0] != smokeTestName {
+			airgappedHardwareInv, err = getAirgappedHardwarePool(conf.StorageBucket)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to get airgapped hardware inventory for Tinkerbell Tests: %v", err)
 		}
@@ -263,6 +279,15 @@ func RunTests(conf instanceRunConf, inventoryCatalogue map[string]*hardwareCatal
 		return "", nil, err
 	}
 
+	defer func() {
+		if cleanupErr := session.cleanupSmokeCandidateImage(); cleanupErr != nil {
+			if err == nil {
+				err = cleanupErr
+			} else {
+				conf.Logger.Error(cleanupErr, "cleaning up the temporary smoke test image")
+			}
+		}
+	}()
 	err = session.setup(conf.Regex)
 	if err != nil {
 		return session.instanceId, nil, err
@@ -300,6 +325,9 @@ func (e *E2ESession) runTests(regex string) (testCommandResult *testCommandResul
 		command = fmt.Sprintf("%s -test.run \"^(%s)$\" -test.timeout %s", command, regex, e2eTimeout)
 	}
 
+	if regex == smokeTestName {
+		return e.runSmokeTest()
+	}
 	command = e.commandWithEnvVars(command)
 
 	opt := ssm.WithOutputToCloudwatch()
@@ -329,7 +357,7 @@ func (c instanceRunConf) runPostTestsProcessing(e *E2ESession, testCommandResult
 			e.downloadJUnitReportToLocalDisk(testName, c.TestReportFolder)
 		}
 
-		if !testCommandResult.Successful() {
+		if !testCommandResult.Successful() && testName != smokeTestName {
 			// For Tinkerbell tests we run multiple tests on the same instance.
 			// Hence upload fails for passed tests within the instance.
 			// TODO (pokearu): Find a way to only upload for failed tests within the instance.
@@ -546,12 +574,12 @@ func getNonAirgappedHardwarePool(storageBucket string) ([]*api.Hardware, error) 
 	if err != nil {
 		return nil, fmt.Errorf("creating aws session for tests: %v", err)
 	}
-	err = s3.DownloadToDisk(awsSession, os.Getenv(tinkerbellHardwareS3FileKeyEnvVar), storageBucket, e2eHardwareCsvFilePath)
+	data, err := s3.Download(awsSession, os.Getenv(tinkerbellHardwareS3FileKeyEnvVar), storageBucket)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download tinkerbell hardware csv: %v", err)
 	}
 
-	hardware, err := api.NewHardwareSliceFromFile(e2eHardwareCsvFilePath)
+	hardware, err := smokeHardwarePool(data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get Tinkerbell hardware: %v", err)
 	}
@@ -564,12 +592,12 @@ func getAirgappedHardwarePool(storageBucket string) ([]*api.Hardware, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating aws session for tests: %v", err)
 	}
-	err = s3.DownloadToDisk(awsSession, os.Getenv(tinkerbellAirgappedHardwareS3FileKeyEnvVar), storageBucket, e2eAirgappedHardwareCsvFilePath)
+	data, err := s3.Download(awsSession, os.Getenv(tinkerbellAirgappedHardwareS3FileKeyEnvVar), storageBucket)
 	if err != nil {
 		return nil, fmt.Errorf("downloading tinkerbell airgapped hardware csv: %v", err)
 	}
 
-	hardware, err := api.NewHardwareSliceFromFile(e2eAirgappedHardwareCsvFilePath)
+	hardware, err := api.NewHardwareSlice(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get Tinkerbell hardware: %v", err)
 	}
