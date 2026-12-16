@@ -98,6 +98,7 @@ phases:
       - |
         if [[ "${TEST_REGEX}" == '^TestTinkerbellKubernetes137UbuntuSnponlyRegistryMirror$' ]]; then
           set -e
+          case "${SGX_TEST_VENDOR_FILTER:-}" in ''|dell|hp) ;; *) echo 'SGX_TEST_VENDOR_FILTER must be dell or hp' >&2; exit 1 ;; esac
           test -n "${EXPECTED_TINKERBELL_IMAGE:?candidate image required}" && test -n "${EXPECTED_TINKERBELL_IMAGE_DIGEST:?candidate index digest required}"
           mkdir -p bin
           case "${SGX_BASE_BUNDLE_URL:?candidate base bundle URL required}" in

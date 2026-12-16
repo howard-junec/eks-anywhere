@@ -73,6 +73,27 @@ func rememberSmokeVendors(data []byte) error {
 	return nil
 }
 
+// Leave the reservation and cleanup to the ordinary scheduler and limit only its eligible pool.
+func selectSmokeVendor(pool []*api.Hardware, selection string) ([]*api.Hardware, error) {
+	if selection == "" {
+		return pool, nil
+	}
+	if selection != "dell" && selection != "hp" {
+		return nil, fmt.Errorf("vendor selection must be dell or hp")
+	}
+	var eligible []*api.Hardware
+	for _, h := range pool {
+		v, ok := smokeInventoryVendors.Load(strings.ToLower(strings.TrimSpace(h.MACAddress)))
+		if ok && v == selection {
+			eligible = append(eligible, h)
+		}
+	}
+	if len(eligible) == 0 {
+		return nil, fmt.Errorf("no matching CI hardware for selected vendor %s", selection)
+	}
+	return eligible, nil
+}
+
 func (e *E2ESession) runSmokeTest() (result *testCommandResult, err error) {
 	if len(e.hardware) != 1 {
 		return nil, fmt.Errorf("the smoke test requires exactly one scheduled machine")

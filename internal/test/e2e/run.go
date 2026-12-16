@@ -105,6 +105,12 @@ func RunTestsInParallel(conf ParallelRunConf) error {
 		if err != nil {
 			return fmt.Errorf("failed to get non-airgapped hardware inventory for Tinkerbell Tests: %v", err)
 		}
+		if len(testsList) == 1 && testsList[0] == smokeTestName {
+			nonAirgappedHardwareInv, err = selectSmokeVendor(nonAirgappedHardwareInv, os.Getenv("SGX_TEST_VENDOR_FILTER"))
+			if err != nil {
+				return err
+			}
+		}
 		nonAirgappedInvCatalogue := newHardwareCatalogue(nonAirgappedHardwareInv)
 		var airgappedHardwareInv []*api.Hardware
 		if len(testsList) != 1 || testsList[0] != smokeTestName {
@@ -621,6 +627,10 @@ func releaseTinkerbellHardware(conf *instanceRunConf, invCatalogue *hardwareCata
 }
 
 func logTinkerbellTestHardwareInfo(conf *instanceRunConf, action string) {
+	if conf.Regex == smokeTestName {
+		conf.Logger.Info(action+" hardware for smoke test", "count", len(conf.Hardware))
+		return
+	}
 	var hardwareInfo []string
 	for _, hardware := range conf.Hardware {
 		hardwareInfo = append(hardwareInfo, hardware.Hostname)
